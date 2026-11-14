@@ -36,7 +36,7 @@ chrono = { version = "0.4.45", default-features = false, features = [
     "clock",
     "std",
 ] }
-clap = { version = "4.6.7", default-features = false, features = [
+clap = { version = "4.6.10", default-features = false, features = [
     "std",
     "help",
     "usage",
@@ -45,27 +45,29 @@ clap = { version = "4.6.7", default-features = false, features = [
     "suggestions",
     "wrap_help",
 ] }
-ctrlc2 = { version = "4.0.0", default-features = false, features = [
+ctrlc2 = { version = "4.0.3", default-features = false, features = [
     "async",
     "termination",
 ] }
-digest_auth = "0.3.1"
+digest_auth = "0.4.0"
 dotenvy = "0.15.7"
-env_logger = { version = "0.11.11", default-features = false, features = [
+env_logger = { version = "0.11.13", default-features = false, features = [
     "humantime",
     "color",
     "auto-color",
 ] }
-hashlink = "0.12.2"
-hickory-proto = "0.26.3"
+hashlink = "0.12.3"
+hickory-proto = { version = "0.26.4", default-features = false, features = [
+    "std",
+] }
 httparse = "1.10.1"
-ipstack = { version = "1.0.1" }
+ipstack = { version = "1.1.0" }
 log = { version = "0.4.35", default-features = false, features = [
     "std",
     "serde",
 ] }
 percent-encoding = "2.3.2"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 shlex = "2.0.1"
 socks5-impl = { version = "0.10.3", default-features = false, features = [
     "protocol",
@@ -82,28 +84,30 @@ tokio = { version = "1.54.1", default-features = false, features = [
     "sync",
 ] }
 tokio-util = "0.7.20"
-tproxy-config = { version = "^7.0.9", default-features = false }
-tun = { version = "0.8.14", features = ["async"] }
+tproxy-config = { version = "7.0.13", default-features = false }
+tun = { version = "0.8.17", features = ["async"] }
 udp-stream = { version = "0.0.13", default-features = false }
 unicase = "2.10.0"
-url = "2.5.8"
+url = "2.5.9"
 
 [target.'cfg(target_os="android")'.dependencies]
 android_logger = "0.15.1"
 jni = { version = "0.22.4", default-features = false }
 
 [target.'cfg(target_os="linux")'.dependencies]
-bincode-next = { version = "3.1.1", optional = true }
+bincode-next = { version = "3.2.1", optional = true }
 tokio = { version = "1.54.1", default-features = false, optional = true, features = [
     "process",
 ] }
 
 [target.'cfg(target_os="windows")'.dependencies]
+# just for once_cell, should be removed once once_cell reference is removed in the future
+critical-section = { version = "1.2.0", features = ["std"] }
 windows-service = { version = "0.8.1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 daemonize = { version = "0.5.0", optional = true }
-nix = { version = "0.31.3", default-features = false, features = [
+nix = { version = "0.32.0", default-features = false, features = [
     "fs",
     "socket",
     "uio",
@@ -114,7 +118,7 @@ chrono = { version = "0.4.45", default-features = false, features = [
     "clock",
     "std",
 ] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 
 # [profile.release]
 # strip = "symbols"
