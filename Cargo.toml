@@ -32,7 +32,7 @@ unshare = ["tokio/process", "bincode-next"]
 [dependencies]
 async-trait = "0.1.92"
 base64easy = "0.1.7"
-chrono = { version = "0.4.45", default-features = false, features = [
+chrono = { version = "0.4.46", default-features = false, features = [
     "clock",
     "std",
 ] }
@@ -61,7 +61,7 @@ hickory-proto = { version = "0.26.4", default-features = false, features = [
     "std",
 ] }
 httparse = "1.10.1"
-ipstack = { version = "1.1.0" }
+ipstack = { version = "1.1.1" }
 log = { version = "0.4.35", default-features = false, features = [
     "std",
     "serde",
@@ -75,7 +75,7 @@ socks5-impl = { version = "0.10.3", default-features = false, features = [
     "serde",
 ] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", default-features = false, features = [
+tokio = { version = "1.54.2", default-features = false, features = [
     "rt-multi-thread",
     "macros",
     "net",
@@ -84,7 +84,7 @@ tokio = { version = "1.54.1", default-features = false, features = [
     "sync",
 ] }
 tokio-util = "0.7.20"
-tproxy-config = { version = "7.0.13", default-features = false }
+tproxy-config = { version = "7.0.14", default-features = false }
 tun = { version = "0.8.17", features = ["async"] }
 udp-stream = { version = "0.0.13", default-features = false }
 unicase = "2.10.0"
@@ -96,7 +96,7 @@ jni = { version = "0.22.4", default-features = false }
 
 [target.'cfg(target_os="linux")'.dependencies]
 bincode-next = { version = "3.2.1", optional = true }
-tokio = { version = "1.54.1", default-features = false, optional = true, features = [
+tokio = { version = "1.54.2", default-features = false, optional = true, features = [
     "process",
 ] }
 
@@ -114,7 +114,7 @@ nix = { version = "0.32.0", default-features = false, features = [
 ] }
 
 [build-dependencies]
-chrono = { version = "0.4.45", default-features = false, features = [
+chrono = { version = "0.4.46", default-features = false, features = [
     "clock",
     "std",
 ] }
