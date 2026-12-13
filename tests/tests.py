@@ -10,6 +10,8 @@ import itertools
 import os
 import signal
 import subprocess
+import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import call, patch
@@ -95,6 +97,43 @@ class Tun2ProxyTest(unittest.TestCase):
             assert fetch(ip_version) == EXPECTED_BODY
         finally:
             stop(p)
+
+    def test_unshare_setup(self):
+        """`--unshare --setup` must not fail with a routing loop error (#285).
+
+        The fetch runs as the admin command inside the namespace created by `--unshare`, which
+        has no route to anything but the TUN device. Proxy connections use sockets created in
+        the original namespace.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            result = os.path.join(tmp, 'result')
+            fetch_script = (
+                'import sys, urllib.request\n'
+                'body = urllib.request.urlopen("http://%s:%d/", timeout=10).read().decode().strip()\n'
+                'open(sys.argv[1] + ".tmp", "w").write(body)\n'
+            ) % (HOSTS[4], WEB_PORT)
+            # The admin command runs in a new mount namespace, but shares the file system.
+            admin_command = ['sh', '-c', '"$0" -c "$1" "$2" && mv "$2.tmp" "$2"', sys.executable, fetch_script, result]
+            p = subprocess.Popen(
+                [get_tool_path(), '--proxy', os.environ['SOCKS5_PROXY'], '--setup', '--unshare', '-v', 'trace',
+                 '--dns', 'virtual', '--', *admin_command],
+                # The process running in the new namespaces does not exit together with the
+                # parent, so give them a process group of their own to clean up both.
+                start_new_session=True)
+            try:
+                deadline = time.monotonic() + 30
+                while not os.path.exists(result):
+                    assert p.poll() is None, 'tun2proxy exited with code %s' % p.returncode
+                    assert time.monotonic() < deadline, 'timed out waiting for the admin command'
+                    time.sleep(0.5)
+                with open(result) as f:
+                    self.assertEqual(f.read(), EXPECTED_BODY)
+            finally:
+                stop(p)
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_generated_test_names_match_invoked_configuration(self):
         Tun2ProxyTest.add_tests()
