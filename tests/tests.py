@@ -165,6 +165,62 @@ class Tun2ProxyTest(unittest.TestCase):
                     make_test(ip_version, dns, proxy_var))
 
 
+def github_step_summary_path():
+    """Return the path of the job summary file if running in GitHub Actions, otherwise None."""
+    if os.environ.get('GITHUB_ACTIONS') != 'true':
+        return None
+    return os.environ.get('GITHUB_STEP_SUMMARY') or None
+
+
+class OutcomeRecordingResult(unittest.TextTestResult):
+    """Text test result that additionally records whether each test passed."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.outcomes = []
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.outcomes.append((test, True))
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.outcomes.append((test, False))
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.outcomes.append((test, False))
+
+
+def write_step_summary(path, outcomes):
+    """Append a table with the outcome of each test to the GitHub Actions job summary."""
+    passed = sum(1 for _, ok in outcomes if ok)
+    lines = [
+        '### Integration tests: %d of %d passed' % (passed, len(outcomes)),
+        '',
+        '| Test | Result |',
+        '| --- | :---: |',
+    ]
+    for test, ok in outcomes:
+        # Errors outside of a test method (e.g. in setUpClass) are not reported as a TestCase.
+        name = test.id().rpartition('.')[2] if isinstance(test, unittest.TestCase) else str(test)
+        lines.append('| `%s` | %s |' % (name, '✅' if ok else '❌'))
+    with open(path, 'a', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n\n')
+
+
+class TestRunner(unittest.TextTestRunner):
+    """Text test runner that also writes a job summary when running in GitHub Actions."""
+    resultclass = OutcomeRecordingResult
+
+    def run(self, test):
+        result = super().run(test)
+        path = github_step_summary_path()
+        if path is not None:
+            write_step_summary(path, result.outcomes)
+        return result
+
+
 if __name__ == '__main__':
     Tun2ProxyTest.add_tests()
-    unittest.main()
+    unittest.main(testRunner=TestRunner)

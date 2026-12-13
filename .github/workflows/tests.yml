@@ -18,8 +18,4 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Run tests against local HTTP, SOCKS4 and SOCKS5 proxies
-        run: docker compose -f tests/compose.yaml up --build --abort-on-container-exit --exit-code-from tests
-
-      - name: Tear down
-        if: always()
-        run: docker compose -f tests/compose.yaml down -t 1
+        run: tests/run-tests.sh

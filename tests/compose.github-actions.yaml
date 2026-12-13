@@ -1,0 +1,9 @@
+# Additions to compose.yaml when running in GitHub Actions, applied by run-tests.sh: makes the
+# job summary file available to the tests, which append the outcome of each test to it.
+services:
+  tests:
+    environment:
+      GITHUB_ACTIONS: ${GITHUB_ACTIONS:?}
+      GITHUB_STEP_SUMMARY: /run/github-step-summary.md
+    volumes:
+      - ${GITHUB_STEP_SUMMARY:?}:/run/github-step-summary.md

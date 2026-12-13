@@ -9,6 +9,11 @@
 SCRIPT_DIR="$(dirname "$0")"
 COMPOSE=(docker compose -f "$SCRIPT_DIR/compose.yaml")
 
+# In GitHub Actions, let the tests write the outcome of each test to the job summary.
+if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -f "${GITHUB_STEP_SUMMARY:-}" ]; then
+    COMPOSE+=(-f "$SCRIPT_DIR/compose.github-actions.yaml")
+fi
+
 "${COMPOSE[@]}" up --build --abort-on-container-exit --exit-code-from tests
 status=$?
 "${COMPOSE[@]}" down -t 1
