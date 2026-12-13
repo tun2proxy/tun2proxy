@@ -172,6 +172,14 @@ pub async fn general_run_async(
         .bypass_ips(&args.bypass)
         .ipv6_default_route(args.ipv6_enabled);
 
+    // When running as the `--unshare` child, proxy connections use sockets transferred from the
+    // parent namespace, so the (otherwise empty) routing table of the new namespace is never used
+    // to reach the proxy. The routing loop check would always fail there, so skip it.
+    #[cfg(all(target_os = "linux", feature = "unshare"))]
+    {
+        tproxy_args = tproxy_args.skip_routing_loop_check(args.socket_transfer_fd.is_some());
+    }
+
     let device = tun::create_as_async(&tun_config)?;
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]

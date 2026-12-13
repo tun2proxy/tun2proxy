@@ -84,7 +84,7 @@ tokio = { version = "1.54.2", default-features = false, features = [
     "sync",
 ] }
 tokio-util = "0.7.20"
-tproxy-config = { version = "7.0.14", default-features = false }
+tproxy-config = { version = "8.0.0", default-features = false }
 tun = { version = "0.8.17", features = ["async"] }
 udp-stream = { version = "0.0.13", default-features = false }
 unicase = "2.10.0"
