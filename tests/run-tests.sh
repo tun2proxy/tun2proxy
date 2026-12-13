@@ -1,12 +1,15 @@
 #!/bin/bash
 #
-# Run as follows:
-# sudo SOCKS5_SERVER=<ip>:<port> HTTP_SERVER=<ip>:<port> ./run-tests.sh
+# Runs the integration tests in the Docker Compose environment defined in tests/compose.yaml,
+# which provides HTTP, SOCKS4 and SOCKS5 proxies and a web server only reachable through them.
 #
-# Alternatively, `cargo test` can be used instead of `./run-tests.sh`.
-# Note that the tests require root privileges and will change
-# the system's default routes.
+# Run as follows (with permission to access the Docker daemon):
+# ./run-tests.sh
 
 SCRIPT_DIR="$(dirname "$0")"
-cd "$SCRIPT_DIR/.."
-docker build -t tun2proxy-tests -f tests/Dockerfile . && docker run -e SOCKS5_SERVER -e HTTP_SERVER --rm -it tun2proxy-tests
+COMPOSE=(docker compose -f "$SCRIPT_DIR/compose.yaml")
+
+"${COMPOSE[@]}" up --build --abort-on-container-exit --exit-code-from tests
+status=$?
+"${COMPOSE[@]}" down -t 1
+exit $status

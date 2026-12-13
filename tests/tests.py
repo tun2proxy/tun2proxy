@@ -1,33 +1,33 @@
+"""Integration tests for tun2proxy.
+
+These tests are meant to run inside the `tests` container of tests/compose.yaml, which provides
+SOCKS4, SOCKS5 and HTTP proxies, a DNS server and a web server that is only reachable through
+the proxies. Each test starts tun2proxy with `--setup`, which reconfigures the container's
+routes and DNS, and fetches a page from the web server.
+"""
 import glob
 import itertools
 import os
+import signal
 import subprocess
 import time
 import unittest
 from unittest.mock import call, patch
-import psutil
 
-import dotenv
 import requests
 
-dotenv.load_dotenv()
+EXPECTED_BODY = 'tun2proxy-test-ok'
+WEB_PORT = 8080
 
+# Host names served by the DNS server of the compose setup, by IP version.
+HOSTS = {
+    None: 'web.test',  # IPv4 and IPv6
+    4: 'web4.test',  # IPv4 only
+    6: 'web6.test',  # IPv6 only
+}
 
-def get_ip(version=None):
-    """provider = 'https://%swtfismyip.com/text'
-    prefix = {
-        None: '',
-        4: 'ipv4.',
-        6: 'ipv6.'
-    }[version]"""
-    provider = 'https://%sipify.org'
-    prefix = {
-        None: 'api64.',
-        4: 'api4.',
-        6: 'api6.'
-    }[version]
-    result = requests.Session().get(provider % prefix).text.strip()
-    return result
+PROXY_VARS = ['SOCKS4_PROXY', 'SOCKS5_PROXY', 'HTTP_PROXY_URL']
+DNS_OPTIONS = ['virtual', 'over-tcp']
 
 
 def get_tool_path():
@@ -35,40 +35,70 @@ def get_tool_path():
     default = default[0] if len(default) > 0 else 'tun2proxy-bin'
     return os.environ.get('TOOL_PATH', default)
 
-def sudo_kill_process_and_children(proc):
+
+def ipv6_enabled():
+    return bool(int(os.environ.get('IPV6', 1)))
+
+
+def test_cases():
+    ip_options = [None, 4]
+    if ipv6_enabled():
+        ip_options.append(6)
+    for ip_version, dns, proxy_var in itertools.product(ip_options, DNS_OPTIONS, PROXY_VARS):
+        # SOCKS4 cannot carry IPv6 destination addresses. With virtual DNS, the host name is
+        # passed to the proxy (SOCKS4a) instead, so only the over-tcp case is impossible.
+        if proxy_var == 'SOCKS4_PROXY' and ip_version == 6 and dns == 'over-tcp':
+            continue
+        yield ip_version, dns, proxy_var
+
+
+def fetch(ip_version, timeout=10.0):
+    """Fetch the test page, retrying until tun2proxy is ready or the timeout expires."""
+    session = requests.Session()
+    # Ignore proxy settings from the environment: the request must go through the TUN device.
+    session.trust_env = False
+    url = 'http://%s:%d/' % (HOSTS[ip_version], WEB_PORT)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            response = session.get(url, timeout=5)
+            response.raise_for_status()
+            return response.text.strip()
+        except requests.RequestException:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+
+
+def stop(proc):
+    if proc.poll() is not None:
+        return
+    # SIGINT lets tun2proxy restore the routes and DNS configuration before exiting.
+    proc.send_signal(signal.SIGINT)
     try:
-        for child in psutil.Process(proc.pid).children(recursive=True):
-            if child.name() == 'tun2proxy-bin':
-                subprocess.run(['sudo', 'kill', str(child.pid)])
-        subprocess.run(['sudo', 'kill', str(proc.pid)])
-    except psutil.NoSuchProcess:
-        pass
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
 
 class Tun2ProxyTest(unittest.TestCase):
     @staticmethod
     def _test(ip_version, dns, proxy_var):
-        ip_noproxy = get_ip(ip_version)
         additional = ['-6'] if ip_version == 6 else []
         p = subprocess.Popen(
-            ['sudo', get_tool_path(), "--proxy", os.getenv(proxy_var), '--setup', '-v', 'trace', '--dns', dns, *additional])
+            [get_tool_path(), '--proxy', os.environ[proxy_var], '--setup', '-v', 'trace', '--dns', dns,
+             '--dns-addr', os.environ['DNS_SERVER'], *additional])
         try:
             time.sleep(1)
-            ip_withproxy = get_ip(ip_version)
-
-            assert ip_noproxy != ip_withproxy
-        except Exception as e:
-            raise e
+            assert p.poll() is None, 'tun2proxy exited with code %s' % p.returncode
+            assert fetch(ip_version) == EXPECTED_BODY
         finally:
-            sudo_kill_process_and_children(p)
-            p.terminate()
-            p.wait()
+            stop(p)
 
     def test_generated_test_names_match_invoked_configuration(self):
         Tun2ProxyTest.add_tests()
-        ip_options = [None, 4]
-        if bool(int(os.environ.get('IPV6', 1))):
-            ip_options.append(6)
-        cases = list(itertools.product(ip_options, ['virtual', 'over-tcp'], ['SOCKS5_PROXY', 'HTTP_PROXY']))
+        cases = list(test_cases())
 
         with patch.object(Tun2ProxyTest, '_test') as run_test:
             for ip_version, dns, proxy_var in cases:
@@ -78,20 +108,20 @@ class Tun2ProxyTest(unittest.TestCase):
 
         self.assertEqual(run_test.call_args_list, [call(*case) for case in cases])
 
+    def test_backend_unreachable_without_proxy(self):
+        """Ensure that the tests are meaningful: without tun2proxy, the web server is unreachable."""
+        with self.assertRaises(requests.RequestException):
+            fetch(4, timeout=0)
+
     @classmethod
     def add_tests(cls):
-        ip_options = [None, 4]
-        if bool(int(os.environ.get('IPV6', 1))):
-            ip_options.append(6)
-
         def make_test(ip_version, dns, proxy_var):
             def test(self):
                 return cls._test(ip_version, dns, proxy_var)
 
             return test
 
-        for ip_version, dns, proxy_var in itertools.product(ip_options, ['virtual', 'over-tcp'],
-                                                            ['SOCKS5_PROXY', 'HTTP_PROXY']):
+        for ip_version, dns, proxy_var in test_cases():
             setattr(cls, 'test_ipv%s_dns%s_proxy%s' % (ip_version, dns, proxy_var),
                     make_test(ip_version, dns, proxy_var))
 

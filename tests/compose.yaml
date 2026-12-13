@@ -1,0 +1,134 @@
+# Self-contained integration test environment for tun2proxy.
+#
+# The `tests` client is only attached to the `frontend` network, while the web server and the
+# DNS server are only attached to the `backend` network. The proxies are attached to both, so
+# the client can only reach the web server through tun2proxy and one of the proxies.
+#
+# Run with:
+#   docker compose -f tests/compose.yaml up --build --abort-on-container-exit --exit-code-from tests
+
+name: tun2proxy-tests
+
+x-proxy-common: &proxy-common
+  networks:
+    frontend:
+    backend:
+  # Resolve the test host names (see config/dnsmasq.conf) when connecting by domain name.
+  # Docker's embedded DNS does not forward queries from containers on internal networks
+  # only, so point the resolver directly to the DNS server.
+  volumes:
+    - ./config/resolv.conf:/etc/resolv.conf:ro
+  depends_on: [dns, web]
+
+services:
+  web:
+    image: busybox:latest
+    networks:
+      backend:
+        ipv4_address: 172.29.82.10
+        ipv6_address: fd00:29:82::10
+    command: ["sh", "-c", "mkdir -p /www && echo tun2proxy-test-ok > /www/index.html && exec httpd -f -p 8080 -h /www"]
+
+  dns:
+    build:
+      context: config
+      dockerfile_inline: |
+        FROM alpine:latest
+        RUN apk add --no-cache dnsmasq
+        COPY dnsmasq.conf /etc/dnsmasq.conf
+        CMD ["dnsmasq", "--keep-in-foreground", "--conf-file=/etc/dnsmasq.conf"]
+    networks:
+      backend:
+        ipv4_address: 172.29.82.53
+        ipv6_address: fd00:29:82::53
+
+  socks:
+    <<: *proxy-common
+    build:
+      context: config
+      dockerfile_inline: |
+        FROM alpine:latest
+        RUN apk add --no-cache dante-server
+        COPY dante.conf /etc/sockd.conf
+        CMD ["sockd", "-f", "/etc/sockd.conf"]
+    networks:
+      frontend:
+        ipv4_address: 172.29.81.20
+      backend:
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "1080"]
+      interval: 2s
+      retries: 60
+
+  # Dante does not support SOCKS4a, which tun2proxy uses for domain names, so SOCKS4 is
+  # provided by gost.
+  socks4:
+    <<: *proxy-common
+    build:
+      context: config
+      dockerfile_inline: |
+        FROM alpine:latest
+        RUN apk add --no-cache gost
+        CMD ["gost", "-L", "socks4://:1080"]
+    networks:
+      frontend:
+        ipv4_address: 172.29.81.40
+      backend:
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "1080"]
+      interval: 2s
+      retries: 60
+
+  http:
+    <<: *proxy-common
+    build:
+      context: config
+      dockerfile_inline: |
+        FROM alpine:latest
+        RUN apk add --no-cache tinyproxy
+        COPY tinyproxy.conf /etc/tinyproxy/tinyproxy.conf
+        CMD ["tinyproxy", "-d", "-c", "/etc/tinyproxy/tinyproxy.conf"]
+    networks:
+      frontend:
+        ipv4_address: 172.29.81.30
+      backend:
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "8888"]
+      interval: 2s
+      retries: 60
+
+  tests:
+    build:
+      context: ..
+      dockerfile: tests/Dockerfile
+    networks: [frontend]
+    # Required for creating the TUN device and changing routes and /etc/resolv.conf.
+    privileged: true
+    environment:
+      SOCKS4_PROXY: socks4://172.29.81.40:1080
+      SOCKS5_PROXY: socks5://172.29.81.20:1080
+      HTTP_PROXY_URL: http://172.29.81.30:8888
+      DNS_SERVER: 172.29.82.53
+    depends_on:
+      socks:
+        condition: service_healthy
+      socks4:
+        condition: service_healthy
+      http:
+        condition: service_healthy
+
+networks:
+  frontend:
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 172.29.81.0/24
+        - subnet: fd00:29:81::/64
+  backend:
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 172.29.82.0/24
+        - subnet: fd00:29:82::/64

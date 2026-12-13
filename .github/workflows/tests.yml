@@ -10,40 +10,19 @@ on:
 name: Integration Tests
 
 jobs:
-  proxy_tests:
-    name: Proxy Tests
+  integration_tests:
+    name: Integration Tests
     runs-on: ubuntu-latest
     if: github.actor != 'dependabot[bot]' && github.actor != 'github-actions[bot]' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request_target' && !github.event.pull_request.head.repo.fork && contains(github.event.pull_request.labels.*.name, 'safe to test')))
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Populate .env
-        env:
-          DOTENV: ${{ secrets.DOTENV }}
-        run: |
-          echo "$DOTENV" > tests/.env
-          ln -s tests/.env
 
-      - name: Set up Python
-        uses: actions/setup-python@v2
-        with:
-          python-version: '3.x'
-      
-      - name: Create virtual environment
-        run: python -m venv venv
-      
-      - name: Activate virtual environment and install dependencies
-        run: |
-          source venv/bin/activate
-          pip install -r tests/requirements.txt
-      
-      - name: Build project
-        run: cargo build --release
+      - name: Run tests against local HTTP, SOCKS4 and SOCKS5 proxies
+        run: docker compose -f tests/compose.yaml up --build --abort-on-container-exit --exit-code-from tests
 
-      - name: Run tests
-        run: |
-          source venv/bin/activate
-          python tests/tests.py
+      - name: Tear down
+        if: always()
+        run: docker compose -f tests/compose.yaml down -t 1
 
   unshare_test:
     name: Unshare Setup Test
