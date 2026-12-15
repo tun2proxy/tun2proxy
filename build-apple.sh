@@ -18,7 +18,7 @@ cargo build --release --target aarch64-apple-ios
 echo "cargo build --release --target x86_64-apple-ios"
 cargo build --release --target x86_64-apple-ios
 
-echo "cargo build --release --target x86_64-apple-ios-sim"
+echo "cargo build --release --target aarch64-apple-ios-sim"
 cargo build --release --target aarch64-apple-ios-sim
 
 echo "Generating includes..."
