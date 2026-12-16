@@ -1,6 +1,9 @@
 use crate::error::Result;
 use hashlink::{LruCache, linked_hash_map::RawEntryMut};
-use hickory_proto::{op::MessageType, rr::RecordType};
+use hickory_proto::{
+    op::{MessageType, OpCode},
+    rr::RecordType,
+};
 use std::{
     collections::HashMap,
     convert::TryInto,
@@ -38,6 +41,18 @@ impl VirtualDns {
             broadcast_addr: ip_pool.last_address(),
             lru_cache: LruCache::new_unbounded(),
         }
+    }
+
+    pub fn answers_query(data: &[u8]) -> Result<bool> {
+        let message = crate::dns::parse_data_to_dns_message(data, false)?;
+        if message.metadata.op_code != OpCode::Query || message.metadata.message_type != MessageType::Query {
+            return Ok(true);
+        }
+        let query = message.queries.first().ok_or("DNS message without a query")?;
+        Ok(matches!(
+            query.query_type(),
+            RecordType::A | RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB | RecordType::PTR
+        ))
     }
 
     /// Returns the DNS response to send back to the client.
@@ -160,8 +175,8 @@ impl VirtualDns {
 mod tests {
     use super::*;
     use hickory_proto::{
-        op::{Message, OpCode, Query},
-        rr::{Name, RecordType},
+        op::{Message, Query},
+        rr::Name,
     };
     use std::str::FromStr;
 
@@ -173,6 +188,25 @@ mod tests {
 
     fn dns(pool: &str) -> VirtualDns {
         VirtualDns::new(IpCidr::from_str(pool).unwrap())
+    }
+
+    #[test]
+    fn answers_queries_for_addresses_only() {
+        for query_type in [
+            RecordType::A,
+            RecordType::AAAA,
+            RecordType::HTTPS,
+            RecordType::SVCB,
+            RecordType::PTR,
+        ] {
+            assert!(VirtualDns::answers_query(&query_wire("example.org.", query_type)).unwrap());
+        }
+        for query_type in [RecordType::SRV, RecordType::TXT, RecordType::MX, RecordType::ANY] {
+            assert!(!VirtualDns::answers_query(&query_wire("example.org.", query_type)).unwrap());
+        }
+        let mut update = Message::new(0, MessageType::Query, OpCode::Update);
+        update.add_query(Query::query(Name::from_str("example.org.").unwrap(), RecordType::SOA));
+        assert!(VirtualDns::answers_query(&update.to_vec().unwrap()).unwrap());
     }
 
     #[test]
