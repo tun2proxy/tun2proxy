@@ -714,7 +714,7 @@ async fn query_dns_over_tcp(
     ) {
         return Err("zone transfers are not forwarded".into());
     }
-    let limit = usize::from(mtu).saturating_sub(IPV6_AND_UDP_HEADER_LEN);
+let limit = usize::from(mtu).saturating_sub(if info.src.is_ipv4() { 28 } else { IPV6_AND_UDP_HEADER_LEN });
     let proxy_handler = mgr.new_proxy_handler(info, None, false).await?;
     let server_addr = proxy_handler.lock().await.get_server_addr();
     let mut server = create_tcp_stream(socket_queue, server_addr).await?;
