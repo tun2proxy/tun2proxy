@@ -496,7 +496,7 @@ where
                             let _session_count = session_count;
                             if let Some(virtual_dns) = virtual_dns
                                 && let Err(err) =
-                                    handle_virtual_dns_session(udp, virtual_dns, mgr, upstream_info, socket_queue, forwards).await
+                                    handle_virtual_dns_session(udp, virtual_dns, mgr, upstream_info, socket_queue, forwards, mtu).await
                             {
                                 log::error!("{info} error \"{err}\"");
                             }
@@ -592,7 +592,13 @@ mod socket_queue_tests {
 const VIRTUAL_DNS_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const VIRTUAL_DNS_MAX_FORWARDS: usize = 64;
 
-type ForwardedQuery = (Vec<u8>, Result<crate::Result<Vec<u8>>, tokio::time::error::Elapsed>);
+const IPV6_AND_UDP_HEADER_LEN: usize = 48;
+
+type ForwardedQuery = (
+    Vec<u8>,
+    Result<crate::Result<Vec<u8>>, tokio::time::error::Elapsed>,
+    tokio::sync::OwnedSemaphorePermit,
+);
 
 async fn handle_virtual_dns_session(
     mut udp: IpStackUdpStream,
@@ -601,6 +607,7 @@ async fn handle_virtual_dns_session(
     upstream_info: SessionInfo,
     socket_queue: Option<Arc<SocketQueue>>,
     forward_permits: Arc<tokio::sync::Semaphore>,
+    mtu: u16,
 ) -> crate::Result<()> {
     let mut buf = [0_u8; 4096];
     let mut forwards = tokio::task::JoinSet::new();
@@ -637,10 +644,9 @@ async fn handle_virtual_dns_session(
                             let mgr = mgr.clone();
                             let socket_queue = socket_queue.clone();
                             forwards.spawn(async move {
-                                let _permit = permit;
-                                let forwarded = query_dns_over_tcp(&query, &mgr, upstream_info, &socket_queue);
+                                let forwarded = query_dns_over_tcp(&query, &mgr, upstream_info, &socket_queue, mtu);
                                 let result = tokio::time::timeout(VIRTUAL_DNS_FORWARD_TIMEOUT, forwarded).await;
-                                (query, result)
+                                (query, result, permit)
                             });
                         }
                     },
@@ -667,7 +673,7 @@ async fn reply_to_forwarded_query(
     joined: Result<ForwardedQuery, tokio::task::JoinError>,
     upstream_info: SessionInfo,
 ) -> crate::Result<()> {
-    let (query, result) = joined.map_err(std::io::Error::other)?;
+    let (query, result, _permit) = joined.map_err(std::io::Error::other)?;
     match result {
         Ok(Ok(response)) => {
             udp.write_all(&response).await?;
@@ -698,7 +704,17 @@ async fn query_dns_over_tcp(
     mgr: &Arc<dyn ProxyHandlerManager>,
     info: SessionInfo,
     socket_queue: &Option<Arc<SocketQueue>>,
+    mtu: u16,
 ) -> crate::Result<Vec<u8>> {
+    let asked = dns::parse_data_to_dns_message(query, false)?;
+    let question = asked.queries.first().ok_or("DNS message without a query")?;
+    if matches!(
+        question.query_type(),
+        hickory_proto::rr::RecordType::AXFR | hickory_proto::rr::RecordType::IXFR
+    ) {
+        return Err("zone transfers are not forwarded".into());
+    }
+    let limit = usize::from(mtu).saturating_sub(IPV6_AND_UDP_HEADER_LEN);
     let proxy_handler = mgr.new_proxy_handler(info, None, false).await?;
     let server_addr = proxy_handler.lock().await.get_server_addr();
     let mut server = create_tcp_stream(socket_queue, server_addr).await?;
@@ -722,7 +738,7 @@ async fn query_dns_over_tcp(
     }
     let mut message = dns::parse_data_to_dns_message(&response, false)?;
     dns::remove_address_entries(&mut message);
-    Ok(message.to_vec()?)
+    Ok(dns::serialize_for_datagram(&message, limit)?)
 }
 
 async fn copy_and_record_traffic<R, W>(reader: &mut R, writer: &mut W, is_tx: bool) -> tokio::io::Result<u64>

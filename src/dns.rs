@@ -29,6 +29,14 @@ pub fn build_server_failure(mut request: Message) -> Message {
     request
 }
 
+pub fn serialize_for_datagram(message: &Message, limit: usize) -> std::io::Result<Vec<u8>> {
+    let data = message.to_vec().map_err(|e| Error::new(InvalidData, e))?;
+    if data.len() <= limit {
+        return Ok(data);
+    }
+    message.truncate().to_vec().map_err(|e| Error::new(InvalidData, e))
+}
+
 pub fn remove_ipv6_entries(message: &mut Message) {
     message.answers.retain(|answer| !matches!(&answer.data, RData::AAAA(_)));
 }
@@ -90,7 +98,10 @@ mod tests {
     use super::*;
     use hickory_proto::{
         op::{OpCode, Query},
-        rr::{RecordType, rdata::SRV},
+        rr::{
+            RecordType,
+            rdata::{SRV, TXT},
+        },
     };
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -106,6 +117,39 @@ mod tests {
         assert_eq!(failure.metadata.response_code, ResponseCode::ServFail);
         assert_eq!(failure.queries[0].query_type(), RecordType::SRV);
         assert!(failure.answers.is_empty());
+    }
+
+    #[test]
+    fn serializes_a_message_that_fits_unchanged() {
+        let mut message = Message::new(9, MessageType::Response, OpCode::Query);
+        message.add_query(Query::query(Name::from_str("example.org.").unwrap(), RecordType::TXT));
+
+        let data = serialize_for_datagram(&message, 512).unwrap();
+
+        assert_eq!(data, message.to_vec().unwrap());
+    }
+
+    #[test]
+    fn truncates_a_message_larger_than_the_limit() {
+        let name = Name::from_str("example.org.").unwrap();
+        let mut message = Message::new(9, MessageType::Response, OpCode::Query);
+        message.add_query(Query::query(name.clone(), RecordType::TXT));
+        for _ in 0..20 {
+            message.add_answer(Record::from_rdata(
+                name.clone(),
+                60,
+                RData::TXT(TXT::try_new(std::iter::once("x".repeat(100).into_bytes())).unwrap()),
+            ));
+        }
+
+        let data = serialize_for_datagram(&message, 512).unwrap();
+
+        assert!(data.len() <= 512);
+        let truncated = Message::from_vec(&data).unwrap();
+        assert_eq!(truncated.metadata.id, 9);
+        assert!(truncated.metadata.truncation);
+        assert_eq!(truncated.queries.len(), 1);
+        assert!(truncated.answers.is_empty());
     }
 
     #[test]
