@@ -23,11 +23,12 @@ path = "src/bin/udpgw_server.rs"
 required-features = ["udpgw"]
 
 [features]
-default = ["udpgw", "unshare", "daemonize"]
+default = ["udpgw", "unshare", "daemonize", "vsock"]
 udpgw = []
 # Only the binaries use it, for --daemonize on unix.
 daemonize = ["dep:daemonize", "dep:windows-service"]
 unshare = ["tokio/process", "bincode-next"]
+vsock = ["dep:tokio-vsock"]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -101,6 +102,7 @@ bincode-next = { version = "3.2.1", optional = true }
 tokio = { version = "1.54.2", default-features = false, optional = true, features = [
     "process",
 ] }
+tokio-vsock = { version = "0.7.3", optional = true }
 
 [target.'cfg(target_os="windows")'.dependencies]
 windows-service = { version = "0.8.1", optional = true }

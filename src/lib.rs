@@ -42,6 +42,9 @@ pub use {
     traffic_status::{TrafficStatus, tun2proxy_set_traffic_status_callback},
 };
 
+#[cfg(all(target_os = "linux", feature = "vsock"))]
+pub use args::ArgVsock;
+
 pub use general_api::general_run_async;
 
 pub const FORCE_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -281,15 +284,52 @@ mod socket_request_retry_tests {
     }
 }
 
-async fn create_tcp_stream(socket_queue: &Option<Arc<SocketQueue>>, peer: SocketAddr) -> std::io::Result<TcpStream> {
-    match &socket_queue {
+#[cfg(all(target_os = "linux", feature = "vsock"))]
+pub(crate) fn proxy_over_vsock(args: &Args) -> bool {
+    args.proxy_vsock.is_some()
+}
+
+#[cfg(not(all(target_os = "linux", feature = "vsock")))]
+pub(crate) fn proxy_over_vsock(_args: &Args) -> bool {
+    false
+}
+
+#[derive(Clone, Default)]
+struct ProxyConnector {
+    socket_queue: Option<Arc<SocketQueue>>,
+    #[cfg(all(target_os = "linux", feature = "vsock"))]
+    vsock: Option<tokio_vsock::VsockAddr>,
+}
+
+#[cfg(all(target_os = "linux", feature = "vsock"))]
+type ProxyStream = tokio_util::either::Either<TcpStream, tokio_vsock::VsockStream>;
+
+#[cfg(not(all(target_os = "linux", feature = "vsock")))]
+type ProxyStream = TcpStream;
+
+#[cfg(all(target_os = "linux", feature = "vsock"))]
+async fn connect_to_proxy(connector: &ProxyConnector, peer: SocketAddr) -> std::io::Result<ProxyStream> {
+    use tokio_util::either::Either;
+    match connector.vsock {
+        Some(addr) => tokio_vsock::VsockStream::connect(addr).await.map(Either::Right),
+        None => create_tcp_stream(connector, peer).await.map(Either::Left),
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "vsock")))]
+async fn connect_to_proxy(connector: &ProxyConnector, peer: SocketAddr) -> std::io::Result<ProxyStream> {
+    create_tcp_stream(connector, peer).await
+}
+
+async fn create_tcp_stream(connector: &ProxyConnector, peer: SocketAddr) -> std::io::Result<TcpStream> {
+    match &connector.socket_queue {
         None => TcpStream::connect(peer).await,
         Some(queue) => queue.recv_tcp(peer.ip().into()).await?.connect(peer).await,
     }
 }
 
-async fn create_udp_stream(socket_queue: &Option<Arc<SocketQueue>>, peer: SocketAddr) -> std::io::Result<UdpStream> {
-    match &socket_queue {
+async fn create_udp_stream(connector: &ProxyConnector, peer: SocketAddr) -> std::io::Result<UdpStream> {
+    match &connector.socket_queue {
         None => {
             let bind_addr = match peer {
                 SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
@@ -321,14 +361,40 @@ where
 {
     log::info!("{} {} starting...", env!("CARGO_PKG_NAME"), version_info!());
 
-    let server_addr = if let Some(addr) = args.proxy.addr.as_ref() {
-        addr.resolve_using_tokio().await?.next()
+    let server_addr = if proxy_over_vsock(&args) {
+        Some(SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)))
+    } else if let Some(addr) = args.proxy.addr.as_ref() {
+        let addr = addr.resolve_using_tokio().await?.next();
+        if let Some(addr) = addr {
+            log::info!("Proxy {} server: {addr}", args.proxy.proxy_type);
+        }
+        addr
     } else {
         None
     };
 
-    if let Some(addr) = server_addr {
-        log::info!("Proxy {} server: {addr}", args.proxy.proxy_type);
+    #[cfg(all(target_os = "linux", feature = "vsock"))]
+    if let Some(vsock) = args.proxy_vsock {
+        if args.proxy.proxy_type == ProxyType::None {
+            return Err("a proxy reached over vsock needs a proxy protocol, not none".into());
+        }
+        #[cfg(feature = "udpgw")]
+        if args.udpgw_server.is_some() {
+            return Err("a proxy reached over vsock cannot be used with a UDP gateway".into());
+        }
+        #[cfg(feature = "unshare")]
+        if args.socket_transfer_fd.is_some() {
+            return Err("a proxy reached over vsock cannot be used with --unshare".into());
+        }
+        if args.dns == ArgDns::Direct {
+            log::warn!("DNS over UDP does not reach a proxy over vsock, use --dns virtual or --dns over-tcp");
+        }
+        log::info!(
+            "Proxy {} server reached over vsock at {}:{}",
+            args.proxy.proxy_type,
+            vsock.cid,
+            vsock.port
+        );
     }
 
     let key = args.proxy.credentials.clone();
@@ -356,6 +422,12 @@ where
 
     #[cfg(not(all(target_os = "linux", feature = "unshare")))]
     let socket_queue = None;
+
+    let connector = ProxyConnector {
+        socket_queue,
+        #[cfg(all(target_os = "linux", feature = "vsock"))]
+        vsock: args.proxy_vsock.map(|vsock| tokio_vsock::VsockAddr::new(vsock.cid, vsock.port)),
+    };
 
     use socks5_impl::protocol::Version::{V4, V5};
     let mgr: Arc<dyn ProxyHandlerManager> = match args.proxy.proxy_type {
@@ -445,10 +517,10 @@ where
                     Ok(proxy_handler) => proxy_handler,
                     Err(err) => break 'run Err(err),
                 };
-                let socket_queue = socket_queue.clone();
+                let connector = connector.clone();
                 session_tasks.spawn(async move {
                     let _session_count = session_count;
-                    if let Err(err) = handle_tcp_session(tcp, proxy_handler, socket_queue).await {
+                    if let Err(err) = handle_tcp_session(tcp, proxy_handler, connector).await {
                         log::error!("{info} error \"{err}\"");
                     }
                 });
@@ -474,10 +546,10 @@ where
                             Ok(proxy_handler) => proxy_handler,
                             Err(err) => break 'run Err(err),
                         };
-                        let socket_queue = socket_queue.clone();
+                        let connector = connector.clone();
                         session_tasks.spawn(async move {
                             let _session_count = session_count;
-                            if let Err(err) = handle_dns_over_tcp_session(udp, proxy_handler, socket_queue, ipv6_enabled).await {
+                            if let Err(err) = handle_dns_over_tcp_session(udp, proxy_handler, connector, ipv6_enabled).await {
                                 log::error!("{info} error \"{err}\"");
                             }
                         });
@@ -490,13 +562,13 @@ where
                         }
                         upstream_info.protocol = IpProtocol::Tcp;
                         let mgr = mgr.clone();
-                        let socket_queue = socket_queue.clone();
+                        let connector = connector.clone();
                         let forwards = virtual_dns_forwards.clone();
                         session_tasks.spawn(async move {
                             let _session_count = session_count;
                             if let Some(virtual_dns) = virtual_dns
                                 && let Err(err) =
-                                    handle_virtual_dns_session(udp, virtual_dns, mgr, upstream_info, socket_queue, forwards, mtu).await
+                                    handle_virtual_dns_session(udp, virtual_dns, mgr, upstream_info, connector, forwards, mtu).await
                             {
                                 log::error!("{info} error \"{err}\"");
                             }
@@ -523,7 +595,7 @@ where
                         Ok(proxy_handler) => proxy_handler,
                         Err(err) => break 'run Err(err),
                     };
-                    let queue = socket_queue.clone();
+                    let connector = connector.clone();
                     session_tasks.spawn(async move {
                         let _session_count = session_count;
                         let dst = info.dst; // real UDP destination address
@@ -531,7 +603,7 @@ where
                             Some(ref d) => socks5_impl::Address::from((d.clone(), dst.port())),
                             None => dst.into(),
                         };
-                        if let Err(e) = handle_udp_gateway_session(udp, udpgw, &dst_addr, proxy_handler, queue, ipv6_enabled).await {
+                        if let Err(e) = handle_udp_gateway_session(udp, udpgw, &dst_addr, proxy_handler, connector, ipv6_enabled).await {
                             log::info!("Ending {info} with \"{e}\"");
                         }
                     });
@@ -539,11 +611,11 @@ where
                 }
                 match mgr.new_proxy_handler(info, domain_name, true).await {
                     Ok(proxy_handler) => {
-                        let socket_queue = socket_queue.clone();
+                        let connector = connector.clone();
                         session_tasks.spawn(async move {
                             let _session_count = session_count;
                             let ty = args.proxy.proxy_type;
-                            if let Err(err) = handle_udp_associate_session(udp, ty, proxy_handler, socket_queue, ipv6_enabled).await {
+                            if let Err(err) = handle_udp_associate_session(udp, ty, proxy_handler, connector, ipv6_enabled).await {
                                 log::info!("Ending {info} with \"{err}\"");
                             }
                         });
@@ -605,7 +677,7 @@ async fn handle_virtual_dns_session(
     dns: Arc<Mutex<VirtualDns>>,
     mgr: Arc<dyn ProxyHandlerManager>,
     upstream_info: SessionInfo,
-    socket_queue: Option<Arc<SocketQueue>>,
+    connector: ProxyConnector,
     forward_permits: Arc<tokio::sync::Semaphore>,
     mtu: u16,
 ) -> crate::Result<()> {
@@ -642,9 +714,9 @@ async fn handle_virtual_dns_session(
                         }
                         Ok(permit) => {
                             let mgr = mgr.clone();
-                            let socket_queue = socket_queue.clone();
+                            let connector = connector.clone();
                             forwards.spawn(async move {
-                                let forwarded = query_dns_over_tcp(&query, &mgr, upstream_info, &socket_queue, mtu);
+                                let forwarded = query_dns_over_tcp(&query, &mgr, upstream_info, &connector, mtu);
                                 let result = tokio::time::timeout(VIRTUAL_DNS_FORWARD_TIMEOUT, forwarded).await;
                                 (query, result, permit)
                             });
@@ -703,7 +775,7 @@ async fn query_dns_over_tcp(
     query: &[u8],
     mgr: &Arc<dyn ProxyHandlerManager>,
     info: SessionInfo,
-    socket_queue: &Option<Arc<SocketQueue>>,
+    connector: &ProxyConnector,
     mtu: u16,
 ) -> crate::Result<Vec<u8>> {
     let asked = dns::parse_data_to_dns_message(query, false)?;
@@ -717,7 +789,7 @@ async fn query_dns_over_tcp(
     let limit = usize::from(mtu).saturating_sub(if info.src.is_ipv4() { 28 } else { IPV6_AND_UDP_HEADER_LEN });
     let proxy_handler = mgr.new_proxy_handler(info, None, false).await?;
     let server_addr = proxy_handler.lock().await.get_server_addr();
-    let mut server = create_tcp_stream(socket_queue, server_addr).await?;
+    let mut server = connect_to_proxy(connector, server_addr).await?;
     handle_proxy_session(&mut server, proxy_handler).await?;
 
     let len = u16::try_from(query.len())?;
@@ -767,7 +839,7 @@ where
 async fn handle_tcp_session(
     mut tcp_stack: IpStackTcpStream,
     proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
-    socket_queue: Option<Arc<SocketQueue>>,
+    connector: ProxyConnector,
 ) -> crate::Result<()> {
     let (session_info, server_addr) = {
         let handler = proxy_handler.lock().await;
@@ -775,7 +847,7 @@ async fn handle_tcp_session(
         (handler.get_session_info(), handler.get_server_addr())
     };
 
-    let mut server = create_tcp_stream(&socket_queue, server_addr).await?;
+    let mut server = connect_to_proxy(&connector, server_addr).await?;
 
     log::info!("Beginning {session_info}");
 
@@ -822,7 +894,7 @@ async fn handle_udp_gateway_session(
     udpgw_client: Arc<UdpGwClient>,
     udp_dst: &socks5_impl::Address,
     proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
-    socket_queue: Option<Arc<SocketQueue>>,
+    connector: ProxyConnector,
     ipv6_enabled: bool,
 ) -> crate::Result<()> {
     let proxy_server_addr = { proxy_handler.lock().await.get_server_addr() };
@@ -840,7 +912,7 @@ async fn handle_udp_gateway_session(
                 }
             }
             None => {
-                let mut tcp_server_stream = create_tcp_stream(&socket_queue, proxy_server_addr).await?;
+                let mut tcp_server_stream = create_tcp_stream(&connector, proxy_server_addr).await?;
                 if let Err(e) = handle_proxy_session(&mut tcp_server_stream, proxy_handler).await {
                     return Err(format!("udpgw connection error: {e}").into());
                 }
@@ -977,10 +1049,15 @@ async fn handle_udp_associate_session(
     mut udp_stack: IpStackUdpStream,
     proxy_type: ProxyType,
     proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
-    socket_queue: Option<Arc<SocketQueue>>,
+    connector: ProxyConnector,
     ipv6_enabled: bool,
 ) -> crate::Result<()> {
     use socks5_impl::{Address, StreamOperation, protocol::UdpHeader};
+
+    #[cfg(all(target_os = "linux", feature = "vsock"))]
+    if connector.vsock.is_some() {
+        return Err("UDP associate is not supported with a proxy reached over vsock".into());
+    }
 
     let (session_info, server_addr, domain_name, udp_addr) = {
         let handler = proxy_handler.lock().await;
@@ -999,13 +1076,13 @@ async fn handle_udp_associate_session(
     let (_server, udp_addr) = match udp_addr {
         Some(udp_addr) => (None, udp_addr),
         None => {
-            let mut server = create_tcp_stream(&socket_queue, server_addr).await?;
+            let mut server = connect_to_proxy(&connector, server_addr).await?;
             let udp_addr = handle_proxy_session(&mut server, proxy_handler).await?;
             (Some(server), udp_addr.ok_or("udp associate failed")?)
         }
     };
 
-    let mut udp_server = create_udp_stream(&socket_queue, udp_addr).await?;
+    let mut udp_server = create_udp_stream(&connector, udp_addr).await?;
 
     let mut buf1 = [0_u8; 4096];
     let mut buf2 = [0_u8; 4096];
@@ -1077,7 +1154,7 @@ async fn handle_udp_associate_session(
 async fn handle_dns_over_tcp_session(
     mut udp_stack: IpStackUdpStream,
     proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
-    socket_queue: Option<Arc<SocketQueue>>,
+    connector: ProxyConnector,
     ipv6_enabled: bool,
 ) -> crate::Result<()> {
     let (session_info, server_addr) = {
@@ -1086,7 +1163,7 @@ async fn handle_dns_over_tcp_session(
         (handler.get_session_info(), handler.get_server_addr())
     };
 
-    let mut server = create_tcp_stream(&socket_queue, server_addr).await?;
+    let mut server = connect_to_proxy(&connector, server_addr).await?;
 
     log::info!("Beginning {session_info}");
 
@@ -1182,7 +1259,10 @@ async fn take_early_server_data(proxy_handler: &Arc<Mutex<dyn ProxyHandler>>) ->
 /// This function is used to handle the business logic of tun2proxy and SOCKS5 server.
 /// When handling UDP proxy, the return value UDP associate IP address is the result of this business logic.
 /// However, when handling TCP business logic, the return value Ok(None) is meaningless, just indicating that the operation was successful.
-async fn handle_proxy_session(server: &mut TcpStream, proxy_handler: Arc<Mutex<dyn ProxyHandler>>) -> crate::Result<Option<SocketAddr>> {
+async fn handle_proxy_session<S>(server: &mut S, proxy_handler: Arc<Mutex<dyn ProxyHandler>>) -> crate::Result<Option<SocketAddr>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut launched = false;
     let mut proxy_handler = proxy_handler.lock().await;
     let dir = OutgoingDirection::ToServer;
