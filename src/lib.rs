@@ -626,19 +626,24 @@ async fn handle_virtual_dns_session(
                             log::debug!("Virtual DNS could not answer a query: {err}");
                         }
                     }
-                    Ok(false) => {
-                        let mgr = mgr.clone();
-                        let socket_queue = socket_queue.clone();
-                        let forward_permits = forward_permits.clone();
-                        forwards.spawn(async move {
-                            let forwarded = async {
-                                let _permit = forward_permits.acquire_owned().await.map_err(std::io::Error::other)?;
-                                query_dns_over_tcp(&query, &mgr, upstream_info, &socket_queue).await
-                            };
-                            let result = tokio::time::timeout(VIRTUAL_DNS_FORWARD_TIMEOUT, forwarded).await;
-                            (query, result)
-                        });
-                    }
+                    Ok(false) => match forward_permits.clone().try_acquire_owned() {
+                        Err(_) => {
+                            log::debug!("Virtual DNS has too many queries to forward, answering SERVFAIL");
+                            if let Err(err) = answer_with_server_failure(&mut udp, &query).await {
+                                log::debug!("Virtual DNS could not answer a query: {err}");
+                            }
+                        }
+                        Ok(permit) => {
+                            let mgr = mgr.clone();
+                            let socket_queue = socket_queue.clone();
+                            forwards.spawn(async move {
+                                let _permit = permit;
+                                let forwarded = query_dns_over_tcp(&query, &mgr, upstream_info, &socket_queue);
+                                let result = tokio::time::timeout(VIRTUAL_DNS_FORWARD_TIMEOUT, forwarded).await;
+                                (query, result)
+                            });
+                        }
+                    },
                 }
             }
             Some(joined) = forwards.join_next() => {
@@ -672,7 +677,11 @@ async fn reply_to_forwarded_query(
         Ok(Err(err)) => log::debug!("Virtual DNS could not forward a query to {}: {err}", upstream_info.dst),
         Err(_) => log::debug!("Virtual DNS timed out forwarding a query to {}", upstream_info.dst),
     }
-    let failure = dns::build_server_failure(dns::parse_data_to_dns_message(&query, false)?);
+    answer_with_server_failure(udp, &query).await
+}
+
+async fn answer_with_server_failure(udp: &mut IpStackUdpStream, query: &[u8]) -> crate::Result<()> {
+    let failure = dns::build_server_failure(dns::parse_data_to_dns_message(query, false)?);
     udp.write_all(&failure.to_vec()?).await?;
     Ok(())
 }

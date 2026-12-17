@@ -160,7 +160,8 @@ This tool implements a virtual DNS feature that is used by switch `--dns virtual
 address from `198.18.0.0/15` is chosen and mapped to the query name. Connections destined for an IP address from that
 range will supply the proxy with the mapped query name instead of the IP address. Queries for records without addresses,
 such as SRV, TXT or MX, are sent over TCP through the proxy to the DNS server, as with `--dns over-tcp`, and records with
-addresses are removed from the answers. If this fails, the client gets a SERVFAIL answer. Since many proxies do not support UDP,
+addresses are removed from the answers. If this fails, or if 64 queries are already being forwarded, the client gets a
+SERVFAIL answer. Since many proxies do not support UDP,
 this enables an out-of-the-box experience in most cases, without relying on third-party resolvers or applications.
 Depending on your use case, you may want to disable this feature using `--dns direct`.
 In that case, you might need an additional tool like [dnsproxy](https://github.com/AdguardTeam/dnsproxy) that is
