@@ -334,6 +334,7 @@ where
     let key = args.proxy.credentials.clone();
     let dns_addr = args.dns_addr;
     let ipv6_enabled = args.ipv6_enabled;
+    let virtual_dns_forwards = Arc::new(tokio::sync::Semaphore::new(VIRTUAL_DNS_MAX_FORWARDS));
     let virtual_dns = if args.dns == ArgDns::Virtual {
         Some(Arc::new(Mutex::new(VirtualDns::new(args.virtual_dns_pool))))
     } else {
@@ -483,10 +484,19 @@ where
                         continue;
                     }
                     if args.dns == ArgDns::Virtual {
+                        let mut upstream_info = info;
+                        if args.virtual_dns_pool.contains(&upstream_info.dst.ip()) {
+                            upstream_info.dst.set_ip(dns_addr);
+                        }
+                        upstream_info.protocol = IpProtocol::Tcp;
+                        let mgr = mgr.clone();
+                        let socket_queue = socket_queue.clone();
+                        let forwards = virtual_dns_forwards.clone();
                         session_tasks.spawn(async move {
                             let _session_count = session_count;
                             if let Some(virtual_dns) = virtual_dns
-                                && let Err(err) = handle_virtual_dns_session(udp, virtual_dns).await
+                                && let Err(err) =
+                                    handle_virtual_dns_session(udp, virtual_dns, mgr, upstream_info, socket_queue, forwards, mtu).await
                             {
                                 log::error!("{info} error \"{err}\"");
                             }
@@ -579,25 +589,156 @@ mod socket_queue_tests {
     }
 }
 
-async fn handle_virtual_dns_session(mut udp: IpStackUdpStream, dns: Arc<Mutex<VirtualDns>>) -> crate::Result<()> {
+const VIRTUAL_DNS_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const VIRTUAL_DNS_MAX_FORWARDS: usize = 64;
+
+const IPV6_AND_UDP_HEADER_LEN: usize = 48;
+
+type ForwardedQuery = (
+    Vec<u8>,
+    Result<crate::Result<Vec<u8>>, tokio::time::error::Elapsed>,
+    tokio::sync::OwnedSemaphorePermit,
+);
+
+async fn handle_virtual_dns_session(
+    mut udp: IpStackUdpStream,
+    dns: Arc<Mutex<VirtualDns>>,
+    mgr: Arc<dyn ProxyHandlerManager>,
+    upstream_info: SessionInfo,
+    socket_queue: Option<Arc<SocketQueue>>,
+    forward_permits: Arc<tokio::sync::Semaphore>,
+    mtu: u16,
+) -> crate::Result<()> {
     let mut buf = [0_u8; 4096];
+    let mut forwards = tokio::task::JoinSet::new();
     loop {
-        let len = match udp.read(&mut buf).await {
-            Err(e) => {
-                // indicate UDP read fails not an error.
-                log::debug!("Virtual DNS session error: {e}");
-                break;
+        tokio::select! {
+            len = udp.read(&mut buf) => {
+                let len = match len {
+                    Err(e) => {
+                        // indicate UDP read fails not an error.
+                        log::debug!("Virtual DNS session error: {e}");
+                        break;
+                    }
+                    Ok(len) => len,
+                };
+                if len == 0 {
+                    break;
+                }
+                let query = buf[..len].to_vec();
+                match VirtualDns::answers_query(&query) {
+                    Err(err) => log::debug!("Virtual DNS ignored a malformed query: {err}"),
+                    Ok(true) => {
+                        if let Err(err) = answer_virtually(&mut udp, &dns, &query).await {
+                            log::debug!("Virtual DNS could not answer a query: {err}");
+                        }
+                    }
+                    Ok(false) => match forward_permits.clone().try_acquire_owned() {
+                        Err(_) => {
+                            log::debug!("Virtual DNS has too many queries to forward, answering SERVFAIL");
+                            if let Err(err) = answer_with_server_failure(&mut udp, &query).await {
+                                log::debug!("Virtual DNS could not answer a query: {err}");
+                            }
+                        }
+                        Ok(permit) => {
+                            let mgr = mgr.clone();
+                            let socket_queue = socket_queue.clone();
+                            forwards.spawn(async move {
+                                let forwarded = query_dns_over_tcp(&query, &mgr, upstream_info, &socket_queue, mtu);
+                                let result = tokio::time::timeout(VIRTUAL_DNS_FORWARD_TIMEOUT, forwarded).await;
+                                (query, result, permit)
+                            });
+                        }
+                    },
+                }
             }
-            Ok(len) => len,
-        };
-        if len == 0 {
+            Some(joined) = forwards.join_next() => {
+                if let Err(err) = reply_to_forwarded_query(&mut udp, joined, upstream_info).await {
+                    log::debug!("Virtual DNS could not answer a forwarded query: {err}");
+                }
+            }
+        }
+    }
+    while let Some(joined) = forwards.join_next().await {
+        if let Err(err) = reply_to_forwarded_query(&mut udp, joined, upstream_info).await {
+            log::debug!("Virtual DNS could not answer a forwarded query: {err}");
             break;
         }
-        let (msg, qname, ip) = dns.lock().await.generate_query(&buf[..len])?;
-        udp.write_all(&msg).await?;
-        log::debug!("Virtual DNS query: {qname} -> {ip}");
     }
     Ok(())
+}
+
+async fn reply_to_forwarded_query(
+    udp: &mut IpStackUdpStream,
+    joined: Result<ForwardedQuery, tokio::task::JoinError>,
+    upstream_info: SessionInfo,
+) -> crate::Result<()> {
+    let (query, result, _permit) = joined.map_err(std::io::Error::other)?;
+    match result {
+        Ok(Ok(response)) => {
+            udp.write_all(&response).await?;
+            log::debug!("Virtual DNS forwarded a query to {}", upstream_info.dst);
+            return Ok(());
+        }
+        Ok(Err(err)) => log::debug!("Virtual DNS could not forward a query to {}: {err}", upstream_info.dst),
+        Err(_) => log::debug!("Virtual DNS timed out forwarding a query to {}", upstream_info.dst),
+    }
+    answer_with_server_failure(udp, &query).await
+}
+
+async fn answer_with_server_failure(udp: &mut IpStackUdpStream, query: &[u8]) -> crate::Result<()> {
+    let failure = dns::build_server_failure(dns::parse_data_to_dns_message(query, false)?);
+    udp.write_all(&failure.to_vec()?).await?;
+    Ok(())
+}
+
+async fn answer_virtually(udp: &mut IpStackUdpStream, dns: &Mutex<VirtualDns>, query: &[u8]) -> crate::Result<()> {
+    let (msg, qname, ip) = dns.lock().await.generate_query(query)?;
+    udp.write_all(&msg).await?;
+    log::debug!("Virtual DNS query: {qname} -> {ip}");
+    Ok(())
+}
+
+async fn query_dns_over_tcp(
+    query: &[u8],
+    mgr: &Arc<dyn ProxyHandlerManager>,
+    info: SessionInfo,
+    socket_queue: &Option<Arc<SocketQueue>>,
+    mtu: u16,
+) -> crate::Result<Vec<u8>> {
+    let asked = dns::parse_data_to_dns_message(query, false)?;
+    let question = asked.queries.first().ok_or("DNS message without a query")?;
+    if matches!(
+        question.query_type(),
+        hickory_proto::rr::RecordType::AXFR | hickory_proto::rr::RecordType::IXFR
+    ) {
+        return Err("zone transfers are not forwarded".into());
+    }
+let limit = usize::from(mtu).saturating_sub(if info.src.is_ipv4() { 28 } else { IPV6_AND_UDP_HEADER_LEN });
+    let proxy_handler = mgr.new_proxy_handler(info, None, false).await?;
+    let server_addr = proxy_handler.lock().await.get_server_addr();
+    let mut server = create_tcp_stream(socket_queue, server_addr).await?;
+    handle_proxy_session(&mut server, proxy_handler).await?;
+
+    let len = u16::try_from(query.len())?;
+    let mut request = Vec::with_capacity(std::mem::size_of::<u16>() + query.len());
+    request.extend_from_slice(&len.to_be_bytes());
+    request.extend_from_slice(query);
+    server.write_all(&request).await?;
+    if let Err(e) = crate::traffic_status::traffic_status_update(request.len(), 0) {
+        log::debug!("Record traffic status error: {e}");
+    }
+
+    let mut response_len = [0_u8; 2];
+    server.read_exact(&mut response_len).await?;
+    let mut response = vec![0_u8; usize::from(u16::from_be_bytes(response_len))];
+    server.read_exact(&mut response).await?;
+    if let Err(e) = crate::traffic_status::traffic_status_update(0, response_len.len() + response.len()) {
+        log::debug!("Record traffic status error: {e}");
+    }
+    let mut message = dns::parse_data_to_dns_message(&response, false)?;
+    dns::remove_address_entries(&mut message);
+    Ok(dns::serialize_for_datagram(&message, limit)?)
 }
 
 async fn copy_and_record_traffic<R, W>(reader: &mut R, writer: &mut W, is_tx: bool) -> tokio::io::Result<u64>
