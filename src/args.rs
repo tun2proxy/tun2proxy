@@ -71,6 +71,16 @@ pub struct Args {
     #[arg(requires = "unshare")]
     pub admin_command: Vec<std::ffi::OsString>,
 
+    /// Connect to the proxy over vsock, at CID:PORT, instead of the address in --proxy,
+    /// which still gives the protocol and credentials. For a virtual machine whose only
+    /// link to its host is vsock.
+    #[cfg(all(target_os = "linux", feature = "vsock"))]
+    #[arg(long, value_name = "CID:PORT")]
+    #[cfg_attr(feature = "udpgw", arg(conflicts_with = "udpgw_server"))]
+    #[cfg_attr(feature = "unshare", arg(conflicts_with = "unshare"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_vsock: Option<ArgVsock>,
+
     /// IPv6 enabled
     #[arg(short = '6', long)]
     pub ipv6_enabled: bool,
@@ -188,6 +198,8 @@ impl Default for Args {
             socket_transfer_fd: None,
             #[cfg(all(target_os = "linux", feature = "unshare"))]
             admin_command: Vec::new(),
+            #[cfg(all(target_os = "linux", feature = "vsock"))]
+            proxy_vsock: None,
             ipv6_enabled: false,
             setup,
             dns: ArgDns::default(),
@@ -232,6 +244,12 @@ impl Args {
 
     pub fn dns(&mut self, dns: ArgDns) -> &mut Self {
         self.dns = dns;
+        self
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vsock"))]
+    pub fn proxy_vsock(&mut self, proxy_vsock: ArgVsock) -> &mut Self {
+        self.proxy_vsock = Some(proxy_vsock);
         self
     }
 
@@ -290,6 +308,28 @@ impl Args {
     }
 }
 
+/// A vsock address: the context ID of a virtual machine or its host, and a port
+#[cfg(all(target_os = "linux", feature = "vsock"))]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArgVsock {
+    pub cid: u32,
+    pub port: u32,
+}
+
+#[cfg(all(target_os = "linux", feature = "vsock"))]
+impl FromStr for ArgVsock {
+    type Err = crate::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let invalid = || crate::Error::from(format!("Invalid vsock address \"{s}\", expected CID:PORT"));
+        let (cid, port) = s.split_once(':').ok_or_else(invalid)?;
+        Ok(ArgVsock {
+            cid: cid.parse().map_err(|_| invalid())?,
+            port: port.parse().map_err(|_| invalid())?,
+        })
+    }
+}
+
 /// DNS query handling strategy
 /// - Virtual: Use a virtual DNS server to handle DNS queries, also known as Fake-IP mode
 /// - OverTcp: Use TCP to send DNS queries to the DNS server
@@ -313,5 +353,49 @@ impl TryFrom<jni::sys::jint> for ArgDns {
             2 => Ok(ArgDns::Direct),
             _ => Err(crate::Error::from("Invalid DNS strategy")),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "vsock"))]
+mod vsock_tests {
+    use super::{ArgVsock, Args};
+    use clap::Parser;
+    use std::str::FromStr;
+
+    const PROXY: [&str; 5] = ["tun2proxy-bin", "--proxy", "http://127.0.0.1:3128", "--tun", "tun0"];
+
+    #[test]
+    fn parses_a_context_id_and_a_port() {
+        assert_eq!(ArgVsock::from_str("2:3128").unwrap(), ArgVsock { cid: 2, port: 3128 });
+    }
+
+    #[test]
+    fn refuses_an_address_that_is_not_two_numbers() {
+        for invalid in ["2", "2:", ":3128", "host:3128", "2:3128:1", "-1:3128", "2:4294967296"] {
+            assert!(ArgVsock::from_str(invalid).is_err(), "{invalid} was accepted");
+        }
+    }
+
+    #[test]
+    fn reads_the_vsock_address_of_the_proxy() {
+        let args = Args::try_parse_from(PROXY.iter().copied().chain(["--proxy-vsock", "2:3128"])).unwrap();
+        assert_eq!(args.proxy_vsock, Some(ArgVsock { cid: 2, port: 3128 }));
+    }
+
+    #[cfg(feature = "udpgw")]
+    #[test]
+    fn refuses_a_udp_gateway_with_a_proxy_over_vsock() {
+        let arguments = PROXY
+            .iter()
+            .copied()
+            .chain(["--proxy-vsock", "2:3128", "--udpgw-server", "127.0.0.1:7300"]);
+        assert!(Args::try_parse_from(arguments).is_err());
+    }
+
+    #[cfg(feature = "unshare")]
+    #[test]
+    fn refuses_unshare_with_a_proxy_over_vsock() {
+        let arguments = PROXY.iter().copied().chain(["--proxy-vsock", "2:3128", "--unshare"]);
+        assert!(Args::try_parse_from(arguments).is_err());
     }
 }
