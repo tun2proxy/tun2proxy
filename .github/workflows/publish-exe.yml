@@ -1,5 +1,10 @@
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (for example v0.8.10)"
+        required: true
+        type: string
   push:
     tags:
       - "v*.*.*"
@@ -18,22 +23,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-unknown-linux-gnu
-          - x86_64-unknown-linux-musl
-          - i686-unknown-linux-musl
-          - aarch64-unknown-linux-gnu
-          - aarch64-unknown-linux-musl
-          - armv7-unknown-linux-musleabi
-          - armv7-unknown-linux-musleabihf
-          - x86_64-apple-darwin
-          - aarch64-apple-darwin
-          - x86_64-pc-windows-msvc
-          - i686-pc-windows-msvc
-          - aarch64-pc-windows-msvc
-          - x86_64-win7-windows-msvc
-          - i686-win7-windows-msvc
-
         include:
           - target: x86_64-unknown-linux-gnu
             host_os: ubuntu-22.04
@@ -66,9 +55,27 @@ jobs:
 
     runs-on: ${{ matrix.host_os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
 
+      - name: Validate release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $RELEASE_TAG"
+            exit 1
+          fi
+          if ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            echo "Tag does not exist: $RELEASE_TAG"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
       - name: Prepare
         shell: bash
         run: |
@@ -136,4 +143,5 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: mypubdir4/*
