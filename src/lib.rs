@@ -700,12 +700,15 @@ async fn query_dns_over_tcp(
     request.extend_from_slice(&len.to_be_bytes());
     request.extend_from_slice(query);
     server.write_all(&request).await?;
+    if let Err(e) = crate::traffic_status::traffic_status_update(request.len(), 0) {
+        log::debug!("Record traffic status error: {e}");
+    }
 
     let mut response_len = [0_u8; 2];
     server.read_exact(&mut response_len).await?;
     let mut response = vec![0_u8; usize::from(u16::from_be_bytes(response_len))];
     server.read_exact(&mut response).await?;
-    if let Err(e) = crate::traffic_status::traffic_status_update(request.len(), response_len.len() + response.len()) {
+    if let Err(e) = crate::traffic_status::traffic_status_update(0, response_len.len() + response.len()) {
         log::debug!("Record traffic status error: {e}");
     }
     let mut message = dns::parse_data_to_dns_message(&response, false)?;
