@@ -383,7 +383,7 @@ where
             return Err("a proxy reached over vsock cannot be used with a UDP gateway".into());
         }
         #[cfg(feature = "unshare")]
-        if args.socket_transfer_fd.is_some() {
+        if args.unshare || args.socket_transfer_fd.is_some() {
             return Err("a proxy reached over vsock cannot be used with --unshare".into());
         }
         if args.dns == ArgDns::Direct {
