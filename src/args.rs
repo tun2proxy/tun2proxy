@@ -1,6 +1,6 @@
 use crate::Result;
 use socks5_impl::ProxyParameters;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 use tproxy_config::IpCidr;
 
@@ -31,6 +31,21 @@ pub struct Args {
     #[cfg_attr(unix, arg(conflicts_with = "tun_fd"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tun: Option<String>,
+
+    /// IPv4 address of the TUN adapter (requires --tun-gateway).
+    #[arg(long, value_name = "IP", requires = "tun_gateway")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tun_ip: Option<Ipv4Addr>,
+
+    /// IPv4 gateway of the TUN adapter (requires --tun-ip).
+    #[arg(long, value_name = "IP", requires = "tun_ip")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tun_gateway: Option<Ipv4Addr>,
+
+    /// IPv4 netmask for --tun-ip (default: 255.255.255.0).
+    #[arg(long, value_name = "MASK", requires = "tun_ip")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tun_netmask: Option<Ipv4Addr>,
 
     /// File descriptor of the tun interface
     #[cfg(unix)]
@@ -176,6 +191,9 @@ impl Default for Args {
         Args {
             proxy: ProxyParameters::default(),
             tun: None,
+            tun_ip: None,
+            tun_gateway: None,
+            tun_netmask: None,
             #[cfg(unix)]
             tun_fd: None,
             #[cfg(unix)]
