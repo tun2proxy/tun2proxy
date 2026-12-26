@@ -22,6 +22,7 @@ A tunnel interface for HTTP and SOCKS proxies on Linux, Android, macOS, iOS and 
 - GFW evasion mechanism for certain use cases (see [issue #35](https://github.com/tun2proxy/tun2proxy/issues/35))
 - SOCKS5 UDP support
 - Native support for proxying DNS over TCP
+- Connection to the proxy over vsock, for a virtual machine without a network interface (Linux)
 - UdpGW (UDP gateway) support for UDP over TCP, see the [wiki](https://github.com/tun2proxy/tun2proxy/wiki/UDP-gateway-feature) for more information
 - Session info embedding for per-app routing on Android (see below)
 
@@ -215,6 +216,9 @@ Options:
       --unshare                            Create a tun interface in a newly created unprivileged namespace while maintaining proxy
                                            connectivity via the global network namespace
       --unshare-pidfile <path>             Create a pidfile of `unshare` process when using `--unshare`
+      --proxy-vsock <CID:PORT>             Connect to the proxy over vsock, at CID:PORT, instead of the address in --proxy, which
+                                           still gives the protocol and credentials. For a virtual machine whose only link to its
+                                           host is vsock
   -6, --ipv6-enabled                       IPv6 enabled
   -s, --setup                              Routing and system setup, which decides whether to setup the routing and system
                                            configuration. This option requires root-like privileges on every platform.
@@ -325,6 +329,21 @@ through the tunnel interface. When virtual DNS is working correctly, you will se
 Note that software like the `NetworkManager` may change the `/etc/resolv.conf` file automatically at any time, which
 will result in DNS leaks. A hacky solution to prevent this consists in making the file immutable as follows:
 `sudo chattr +i "$(realpath /etc/resolv.conf)"`.
+
+### Proxy over vsock
+
+A virtual machine without a network interface can still reach a proxy on its host over vsock. On Linux,
+`--proxy-vsock CID:PORT` makes tun2proxy connect to the proxy at that vsock address instead of the address in `--proxy`.
+`--proxy` still gives the protocol and credentials. For example, to reach an HTTP proxy that the host serves on vsock
+port 3128 (CID 2 is always the host):
+
+```
+tun2proxy-bin --tun tun0 --proxy http://127.0.0.1:3128 --proxy-vsock 2:3128 --dns virtual
+```
+
+Only TCP reaches the proxy over vsock. tun2proxy thus refuses `--proxy-vsock` together with `--udpgw-server` or
+`--unshare`, and a SOCKS5 proxy cannot carry UDP. Use `--dns virtual` or `--dns over-tcp`, so that DNS queries reach
+the proxy over TCP.
 
 ### IPv6
 
