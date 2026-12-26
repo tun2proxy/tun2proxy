@@ -54,7 +54,7 @@ pub struct Args {
     /// tun2proxy then acts as the gateway of an Ethernet segment, to which
     /// e.g. virtual machines can be connected by means of a bridge.
     /// A device passed by --tun-fd must have been opened with IFF_NO_PI and
-    /// without IFF_VNET_HDR, as there are no offloads for TAP devices.
+    /// without IFF_VNET_HDR, as TAP devices have no offloads and a single queue.
     #[cfg(target_os = "linux")]
     #[arg(long)]
     #[serde(default)]
@@ -184,6 +184,15 @@ pub struct Args {
     #[serde(default)]
     pub no_offload: bool,
 
+    /// How many queues the tun interface has. Each has a task of its own, so more of them
+    /// can use more CPUs [default: half of the CPUs, at most 4]. An interface that exists
+    /// already has only one, unless it was made for several, for example with
+    /// `ip tuntap add name tun0 mode tun multi_queue user NAME`. A --tun-fd is always one.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "number")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queues: Option<usize>,
+
     /// UDP timeout in seconds
     #[arg(long, value_name = "seconds", default_value = "10")]
     pub udp_timeout: u64,
@@ -276,6 +285,8 @@ impl Default for Args {
             socks5_pipeline: false,
             #[cfg(target_os = "linux")]
             no_offload: false,
+            #[cfg(target_os = "linux")]
+            queues: None,
             udp_timeout: 10,
             verbosity: log::LevelFilter::Info,
             virtual_dns_pool: IpCidr::from_str("198.18.0.0/15").unwrap(),
@@ -358,6 +369,12 @@ impl Args {
     #[cfg(target_os = "linux")]
     pub fn no_offload(&mut self, no_offload: bool) -> &mut Self {
         self.no_offload = no_offload;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn queues(&mut self, queues: usize) -> &mut Self {
+        self.queues = Some(queues);
         self
     }
 

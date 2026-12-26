@@ -169,6 +169,28 @@ pub(crate) fn tap_gateway(args: &Args, mtu: u16) -> std::io::Result<crate::tap::
     Ok(crate::tap::Gateway::new(gateway, netmask, dhcp))
 }
 
+/// About half of the work is to exchange packets with the kernel, which each queue does in a task of its own. The other
+/// half is that of the sessions. With more than 4 queues, nobody has measured it.
+#[cfg(target_os = "linux")]
+fn default_queues() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    cpus.div_ceil(2).min(4)
+}
+
+/// Forgets what has arrived while the queues were opened. Each further queue changes where the kernel puts a connection. So
+/// a stack could accept one that later continues in another queue, whose stack does not know it and resets it. Now it is as
+/// if tun2proxy had started a moment later, and whoever has sent these packets repeats them.
+#[cfg(target_os = "linux")]
+fn discard_early_packets(queues: &[tun::AsyncDevice]) {
+    const MAX_PACKETS: usize = 10_000; // Only if new ones keep arriving, there can be more.
+    let mut buf = [0; 64]; // The rest of each packet is lost as well.
+    for queue in queues {
+        let mut discard_one = || queue.recv_timeout(&mut buf, std::time::Duration::ZERO).is_ok();
+        let count = (0..MAX_PACKETS).take_while(|_| discard_one()).count();
+        log::debug!("Packets that were too early for their queue: {count}");
+    }
+}
+
 /// Run the tun2proxy component with some arguments.
 pub async fn general_run_async(
     args: Args,
@@ -225,6 +247,17 @@ pub async fn general_run_async(
     }
 
     #[cfg(target_os = "linux")]
+    let queues = if args.tap {
+        if args.queues.is_some_and(|queues| queues > 1) {
+            log::warn!("A TAP device only has one queue");
+        }
+        // The TAP adapter learns the MAC addresses of the hosts from their packets, which could be in any queue.
+        1
+    } else {
+        args.queues.unwrap_or_else(default_queues)
+    };
+
+    #[cfg(target_os = "linux")]
     tun_config.platform_config(|cfg| {
         // Linux's /dev/net/tun interface can optionally prepend a 4-byte PI header.
         // tun2proxy accepts raw IP/Ethernet packets only, so always request IFF_NO_PI.
@@ -234,6 +267,7 @@ pub async fn general_run_async(
         cfg.packet_information(false);
         // The header for large packets would come before that of the Ethernet frames, where the TAP adapter does not expect it.
         cfg.offload(!args.no_offload && !args.tap);
+        cfg.multi_queue(queues > 1);
         cfg.ensure_root_privileges(args.setup);
     });
 
@@ -282,8 +316,33 @@ pub async fn general_run_async(
         if vnet_hdr && !args.no_offload { "on" } else { "off" }
     );
 
+    #[allow(unused_mut)]
+    let mut devices = vec![device];
+    // The kernel would move connections to other queues if more were opened later.
+    #[cfg(target_os = "linux")]
+    {
+        while devices.len() < queues {
+            match devices[0].new_queue().and_then(|queue| Ok(tun::AsyncDevice::new(queue)?)) {
+                Ok(queue) => devices.push(queue),
+                Err(err) => {
+                    // By default, this is only an attempt.
+                    let level = args.queues.map_or(log::Level::Debug, |_| log::Level::Warn);
+                    log::log!(level, "The TUN device cannot have more queues: {err}");
+                    break;
+                }
+            }
+        }
+        if devices.len() > 1 {
+            // The kernel first chooses the queue for a packet, and then puts it there. If the sender was interrupted
+            // between the two, the packet is still on its way to a queue that was right before.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            discard_early_packets(&devices);
+        }
+        log::info!("Queues of the TUN device: {}", devices.len());
+    }
+
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    if let Ok(tun_name) = tun::AbstractDevice::tun_name(&*device) {
+    if let Ok(tun_name) = tun::AbstractDevice::tun_name(&*devices[0]) {
         // Above line is equivalent to: `use tun::AbstractDevice; if let Ok(tun_name) = device.tun_name() {`
         tproxy_args = tproxy_args.tun_name(&tun_name);
     }
@@ -322,8 +381,8 @@ pub async fn general_run_async(
         }
     }
 
-    let join_handle = tokio::spawn(crate::run_with_vnet_hdr(
-        device,
+    let join_handle = tokio::spawn(crate::run_with_queues(
+        devices,
         tun_mtu,
         vnet_hdr,
         args.clone(),

@@ -22,6 +22,7 @@ use std::{
     io::ErrorKind,
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -374,13 +375,38 @@ pub async fn run<D>(device: D, mtu: u16, args: Args, shutdown_token: Cancellatio
 where
     D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    run_with_vnet_hdr(device, mtu, false, args, shutdown_token).await
+    run_with_queues(vec![device], mtu, false, args, shutdown_token).await
 }
 
-/// The same as [`run`]. `vnet_hdr` tells whether each packet from and to the device has a virtual network header, which
-/// allows large packets.
-pub(crate) async fn run_with_vnet_hdr<D>(
-    device: D,
+/// Creates the stack for a device or one of its queues. That of a TAP device has Ethernet frames, which the stack does not know.
+fn new_ip_stack<D>(config: ipstack::IpStackConfig, device: D, _mtu: u16, _args: &Args) -> crate::Result<ipstack::IpStack>
+where
+    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    #[cfg(target_os = "linux")]
+    if _args.tap {
+        let device = tap::TapDevice::new(device, _mtu, general_api::tap_gateway(_args, _mtu)?);
+        return Ok(ipstack::IpStack::new(config, device));
+    }
+    Ok(ipstack::IpStack::new(config, device))
+}
+
+/// Waits for the next stream from any of the stacks.
+async fn accept(ip_stacks: &mut [ipstack::IpStack]) -> ipstack::Result<IpStackStream> {
+    let mut streams: Vec<_> = ip_stacks.iter_mut().map(|ip_stack| Box::pin(ip_stack.accept())).collect();
+    std::future::poll_fn(|cx| {
+        let mut results = streams.iter_mut().map(|stream| stream.as_mut().poll(cx));
+        results.find(Poll::is_ready).unwrap_or(Poll::Pending)
+    })
+    .await
+}
+
+/// The same as [`run`] for all queues of a device. As long as their number does not change, the kernel puts all packets
+/// of a connection into the same one. So each queue has a stack of its own, which only knows the connections in it.
+///
+/// `vnet_hdr` tells whether each packet from and to the device has a virtual network header, which allows large packets.
+pub(crate) async fn run_with_queues<D>(
+    queues: Vec<D>,
     mtu: u16,
     vnet_hdr: bool,
     args: Args,
@@ -479,16 +505,10 @@ where
     ipstack_config.with_tcp_config(tcp_cfg);
     ipstack_config.udp_timeout(std::time::Duration::from_secs(args.udp_timeout));
 
-    #[cfg(target_os = "linux")]
-    let mut ip_stack = if args.tap {
-        let device = tap::TapDevice::new(device, mtu, general_api::tap_gateway(&args, mtu)?);
-        ipstack::IpStack::new(ipstack_config, device)
-    } else {
-        ipstack::IpStack::new(ipstack_config, device)
-    };
-
-    #[cfg(not(target_os = "linux"))]
-    let mut ip_stack = ipstack::IpStack::new(ipstack_config, device);
+    let mut ip_stacks = queues
+        .into_iter()
+        .map(|queue| new_ip_stack(ipstack_config.clone(), queue, mtu, &args))
+        .collect::<crate::Result<Vec<_>>>()?;
 
     #[cfg(feature = "udpgw")]
     let udpgw_client = args.udpgw_server.map(|addr| {
@@ -530,7 +550,7 @@ where
             _ = session_tasks.join_next(), if !session_tasks.is_empty() => {
                 continue;
             }
-            ip_stack_stream = ip_stack.accept() => {
+            ip_stack_stream = accept(&mut ip_stacks) => {
                 match ip_stack_stream {
                     Ok(stream) => stream,
                     Err(err) => break 'run Err(err.into()),
