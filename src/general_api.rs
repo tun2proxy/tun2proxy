@@ -107,6 +107,48 @@ pub fn general_run_for_api(args: Args, tun_mtu: u16, packet_information: bool) -
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+fn tun_settings(args: &Args) -> std::io::Result<tproxy_config::TproxyArgs> {
+    use std::io::{Error, ErrorKind::InvalidInput};
+    let mut settings = tproxy_config::TproxyArgs::new();
+    let (ip, gateway) = match (args.tun_ip, args.tun_gateway) {
+        (None, None) if args.tun_netmask.is_none() => return Ok(settings),
+        (Some(ip), Some(gateway)) => (ip, gateway),
+        _ => return Err(Error::new(InvalidInput, "provide both --tun-ip and --tun-gateway")),
+    };
+    if let Some(mask) = args.tun_netmask {
+        settings = settings.tun_netmask(mask.into());
+    }
+    let std::net::IpAddr::V4(mask) = settings.tun_netmask else {
+        return Err(Error::new(InvalidInput, "expected an IPv4 netmask"));
+    };
+    let mask = u32::from(mask);
+    if mask == 0 || mask.trailing_zeros() + mask.count_ones() != 32 {
+        return Err(Error::new(InvalidInput, "expected a contiguous, nonzero IPv4 netmask"));
+    }
+    let network = u32::from(ip) & mask;
+    if ip == gateway || network != u32::from(gateway) & mask {
+        return Err(Error::new(
+            InvalidInput,
+            "TUN address and gateway must be distinct and in the same subnet",
+        ));
+    }
+    for addr in [ip, gateway] {
+        let host = u32::from(addr) & !mask;
+        let has_network_and_broadcast_addresses = !mask > 1;
+        let is_network_or_broadcast = host == 0 || host == !mask;
+        // Both endpoints are usable on a /31 point-to-point link.
+        if addr.is_unspecified()
+            || addr.is_multicast()
+            || addr.is_broadcast()
+            || (has_network_and_broadcast_addresses && is_network_or_broadcast)
+        {
+            return Err(Error::new(InvalidInput, "invalid TUN host address"));
+        }
+    }
+    Ok(settings.tun_ip(ip.into()).tun_gateway(gateway.into()))
+}
+
 /// Run the tun2proxy component with some arguments.
 pub async fn general_run_async(
     args: Args,
@@ -124,13 +166,18 @@ pub async fn general_run_async(
         None
     };
 
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    let mut tproxy_args = tun_settings(&args)?;
     let mut tun_config = tun::Configuration::default();
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     {
-        use tproxy_config::{TUN_GATEWAY, TUN_IPV4, TUN_NETMASK};
-        tun_config.address(TUN_IPV4).netmask(TUN_NETMASK).mtu(tun_mtu).up();
-        tun_config.destination(TUN_GATEWAY);
+        tun_config
+            .address(tproxy_args.tun_ip)
+            .netmask(tproxy_args.tun_netmask)
+            .mtu(tun_mtu)
+            .up();
+        tun_config.destination(tproxy_args.tun_gateway);
     }
 
     #[cfg(unix)]
@@ -165,12 +212,13 @@ pub async fn general_run_async(
     });
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    #[allow(unused_variables)]
-    let mut tproxy_args = tproxy_config::TproxyArgs::new()
-        .tun_dns(args.dns_addr)
-        .proxy_addr(_proxy_addr.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0))))
-        .bypass_ips(&args.bypass)
-        .ipv6_default_route(args.ipv6_enabled);
+    {
+        tproxy_args = tproxy_args
+            .tun_dns(args.dns_addr)
+            .proxy_addr(_proxy_addr.unwrap_or_else(|| (std::net::Ipv4Addr::UNSPECIFIED, 0).into()))
+            .bypass_ips(&args.bypass)
+            .ipv6_default_route(args.ipv6_enabled);
+    }
 
     // When running as the `--unshare` child, proxy connections use sockets transferred from the
     // parent namespace, so the (otherwise empty) routing table of the new namespace is never used
@@ -268,5 +316,95 @@ mod tests {
 
         drop(guard);
         assert!(TUN_QUIT.lock().unwrap().is_none());
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+mod tun_settings_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(flags: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(
+            ["tun2proxy-bin", "--setup", "--proxy", "socks5://127.0.0.1:1080"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+    }
+
+    #[test]
+    fn preserves_defaults() {
+        let settings = tun_settings(&parse(&[]).unwrap()).unwrap();
+        assert_eq!(settings.tun_ip, tproxy_config::TUN_IPV4);
+        assert_eq!(settings.tun_gateway, tproxy_config::TUN_GATEWAY);
+        assert_eq!(settings.tun_netmask, tproxy_config::TUN_NETMASK);
+    }
+
+    #[test]
+    fn accepts_custom_subnet_and_optional_mask() {
+        let mut flags = vec!["--tun-ip", "192.168.254.33", "--tun-gateway", "192.168.254.1"];
+        let settings = tun_settings(&parse(&flags).unwrap()).unwrap();
+        assert_eq!(settings.tun_ip.to_string(), "192.168.254.33");
+        assert_eq!(settings.tun_gateway.to_string(), "192.168.254.1");
+        assert_eq!(settings.tun_netmask, tproxy_config::TUN_NETMASK);
+        flags.extend(["--tun-netmask", "255.255.255.192"]);
+        assert_eq!(
+            tun_settings(&parse(&flags).unwrap()).unwrap().tun_netmask.to_string(),
+            "255.255.255.192"
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_or_ipv6_options() {
+        for flag in ["--tun-ip", "--tun-gateway", "--tun-netmask"] {
+            assert!(parse(&[flag, "192.0.2.1"]).is_err());
+        }
+        assert!(parse(&["--tun-ip", "::1", "--tun-gateway", "192.0.2.1"]).is_err());
+    }
+
+    #[test]
+    fn accepts_point_to_point_slash31() {
+        let args = parse(&[
+            "--tun-ip",
+            "192.0.2.0",
+            "--tun-gateway",
+            "192.0.2.1",
+            "--tun-netmask",
+            "255.255.255.254",
+        ])
+        .unwrap();
+        let settings = tun_settings(&args).unwrap();
+        assert_eq!(settings.tun_ip.to_string(), "192.0.2.0");
+        assert_eq!(settings.tun_gateway.to_string(), "192.0.2.1");
+        assert_eq!(settings.tun_netmask.to_string(), "255.255.255.254");
+    }
+
+    #[test]
+    fn rejects_equal_endpoints_for_slash32() {
+        let args = parse(&[
+            "--tun-ip",
+            "192.0.2.1",
+            "--tun-gateway",
+            "192.0.2.1",
+            "--tun-netmask",
+            "255.255.255.255",
+        ])
+        .unwrap();
+        assert!(tun_settings(&args).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_networks() {
+        for (gateway, mask) in [
+            ("192.0.2.33", "255.255.255.0"),
+            ("192.0.3.1", "255.255.255.0"),
+            ("192.0.2.0", "255.255.255.0"),
+            ("192.0.2.255", "255.255.255.0"),
+            ("192.0.2.1", "255.0.255.0"),
+            ("192.0.2.1", "0.0.0.0"),
+        ] {
+            let args = parse(&["--tun-ip", "192.0.2.33", "--tun-gateway", gateway, "--tun-netmask", mask]).unwrap();
+            assert!(tun_settings(&args).is_err(), "{gateway} {mask}");
+        }
     }
 }

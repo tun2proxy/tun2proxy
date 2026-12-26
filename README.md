@@ -122,6 +122,19 @@ locally), you will additionally need to provide the public IP address of the ser
 actually tunneled. In such a case, the tool will tell you to specify the address through `--bypass <IP/CIDR>` if you
 wish to make use of the automated setup feature.
 
+### Avoiding TUN subnet conflicts
+
+If the default TUN subnet overlaps a LAN, its connected route may take precedence over a broader
+`--bypass` route. On Windows, Linux and macOS, choose an unused subnet and pass both the adapter
+address and gateway. For example, add these options to the command above:
+
+```text
+--tun-ip 192.168.254.33 --tun-gateway 192.168.254.1 --tun-netmask 255.255.255.0
+```
+
+The addresses must be distinct hosts in the same subnet. The mask defaults to 255.255.255.0.
+These settings apply to the adapter and automatic route setup. The virtual DNS pool is configured separately.
+
 ## Manual Setup
 
 A standard setup, which would route all traffic from your system through the tunnel interface, could look as follows:
@@ -193,6 +206,9 @@ Options:
                                            socks5://myname:pass%40word@127.0.0.1:1080
   -t, --tun <name>                         Name of the tun interface, such as tun0, utun4, etc. If this option is not provided, the
                                            OS will generate a random one
+      --tun-ip <IP>                        IPv4 address of the TUN adapter (requires --tun-gateway)
+      --tun-gateway <IP>                   IPv4 gateway of the TUN adapter (requires --tun-ip)
+      --tun-netmask <MASK>                 IPv4 netmask for --tun-ip (default: 255.255.255.0)
       --tun-fd <fd>                        File descriptor of the tun interface
       --close-fd-on-drop <BOOL>            Close the received file descriptor on drop (requires --tun-fd) [possible values: true,
                                            false]
