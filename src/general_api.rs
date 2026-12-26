@@ -135,8 +135,14 @@ fn tun_settings(args: &Args) -> std::io::Result<tproxy_config::TproxyArgs> {
     }
     for addr in [ip, gateway] {
         let host = u32::from(addr) & !mask;
+        let has_network_and_broadcast_addresses = !mask > 1;
+        let is_network_or_broadcast = host == 0 || host == !mask;
         // Both endpoints are usable on a /31 point-to-point link.
-        if addr.is_unspecified() || addr.is_multicast() || addr.is_broadcast() || (!mask > 1 && (host == 0 || host == !mask)) {
+        if addr.is_unspecified()
+            || addr.is_multicast()
+            || addr.is_broadcast()
+            || (has_network_and_broadcast_addresses && is_network_or_broadcast)
+        {
             return Err(Error::new(InvalidInput, "invalid TUN host address"));
         }
     }
@@ -209,7 +215,7 @@ pub async fn general_run_async(
     {
         tproxy_args = tproxy_args
             .tun_dns(args.dns_addr)
-            .proxy_addr(_proxy_addr.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0))))
+            .proxy_addr(_proxy_addr.unwrap_or_else(|| (std::net::Ipv4Addr::UNSPECIFIED, 0).into()))
             .bypass_ips(&args.bypass)
             .ipv6_default_route(args.ipv6_enabled);
     }
@@ -354,6 +360,37 @@ mod tun_settings_tests {
             assert!(parse(&[flag, "192.0.2.1"]).is_err());
         }
         assert!(parse(&["--tun-ip", "::1", "--tun-gateway", "192.0.2.1"]).is_err());
+    }
+
+    #[test]
+    fn accepts_point_to_point_slash31() {
+        let args = parse(&[
+            "--tun-ip",
+            "192.0.2.0",
+            "--tun-gateway",
+            "192.0.2.1",
+            "--tun-netmask",
+            "255.255.255.254",
+        ])
+        .unwrap();
+        let settings = tun_settings(&args).unwrap();
+        assert_eq!(settings.tun_ip.to_string(), "192.0.2.0");
+        assert_eq!(settings.tun_gateway.to_string(), "192.0.2.1");
+        assert_eq!(settings.tun_netmask.to_string(), "255.255.255.254");
+    }
+
+    #[test]
+    fn rejects_equal_endpoints_for_slash32() {
+        let args = parse(&[
+            "--tun-ip",
+            "192.0.2.1",
+            "--tun-gateway",
+            "192.0.2.1",
+            "--tun-netmask",
+            "255.255.255.255",
+        ])
+        .unwrap();
+        assert!(tun_settings(&args).is_err());
     }
 
     #[test]
