@@ -374,6 +374,21 @@ pub async fn run<D>(device: D, mtu: u16, args: Args, shutdown_token: Cancellatio
 where
     D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    run_with_vnet_hdr(device, mtu, false, args, shutdown_token).await
+}
+
+/// The same as [`run`]. `vnet_hdr` tells whether each packet from and to the device has a virtual network header, which
+/// allows large packets.
+pub(crate) async fn run_with_vnet_hdr<D>(
+    device: D,
+    mtu: u16,
+    vnet_hdr: bool,
+    args: Args,
+    shutdown_token: CancellationToken,
+) -> crate::Result<usize>
+where
+    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     log::info!("{} {} starting...", env!("CARGO_PKG_NAME"), version_info!());
 
     let server_addr = if proxy_over_vsock(&args) {
@@ -455,6 +470,7 @@ where
 
     let mut ipstack_config = ipstack::IpStackConfig::default();
     ipstack_config.mtu(mtu)?;
+    ipstack_config.vnet_hdr(vnet_hdr);
     let mut tcp_cfg = ipstack::TcpConfig::default();
     tcp_cfg.timeout = std::time::Duration::from_secs(args.tcp_timeout);
     if let Some(mss) = args.tcp_mss {

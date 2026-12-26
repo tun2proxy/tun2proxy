@@ -232,6 +232,8 @@ pub async fn general_run_async(
         // with IFF_NO_PI by its owner before it is passed to tun2proxy.
         #[allow(deprecated)]
         cfg.packet_information(false);
+        // The header for large packets would come before that of the Ethernet frames, where the TAP adapter does not expect it.
+        cfg.offload(!args.no_offload && !args.tap);
         cfg.ensure_root_privileges(args.setup);
     });
 
@@ -268,6 +270,17 @@ pub async fn general_run_async(
     }
 
     let device = tun::create_as_async(&tun_config)?;
+    let vnet_hdr = tun::AbstractDevice::vnet_hdr(&*device);
+    #[cfg(target_os = "linux")]
+    if args.tap && vnet_hdr {
+        let error = "a TAP device passed by --tun-fd must have been opened without IFF_VNET_HDR";
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error));
+    }
+    #[cfg(target_os = "linux")]
+    log::info!(
+        "Segmentation offloads of the TUN device: {}",
+        if vnet_hdr && !args.no_offload { "on" } else { "off" }
+    );
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     if let Ok(tun_name) = tun::AbstractDevice::tun_name(&*device) {
@@ -309,7 +322,13 @@ pub async fn general_run_async(
         }
     }
 
-    let join_handle = tokio::spawn(crate::run(device, tun_mtu, args.clone(), shutdown_token.clone()));
+    let join_handle = tokio::spawn(crate::run_with_vnet_hdr(
+        device,
+        tun_mtu,
+        vnet_hdr,
+        args.clone(),
+        shutdown_token.clone(),
+    ));
 
     match join_handle.await? {
         Ok(sessions) => {

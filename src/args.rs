@@ -53,7 +53,8 @@ pub struct Args {
     /// Use a TAP device (layer 2) instead of a TUN device (layer 3).
     /// tun2proxy then acts as the gateway of an Ethernet segment, to which
     /// e.g. virtual machines can be connected by means of a bridge.
-    /// A device passed by --tun-fd must have been opened with IFF_NO_PI.
+    /// A device passed by --tun-fd must have been opened with IFF_NO_PI and
+    /// without IFF_VNET_HDR, as there are no offloads for TAP devices.
     #[cfg(target_os = "linux")]
     #[arg(long)]
     #[serde(default)]
@@ -173,6 +174,16 @@ pub struct Args {
     #[serde(default)]
     pub socks5_pipeline: bool,
 
+    /// Exchange only packets that fit into the MTU with the kernel. By default, large
+    /// ones with the data of many segments are exchanged as well, which makes transfers
+    /// several times as fast. That needs a kernel which supports it, and a --tun-fd has
+    /// to be opened with IFF_VNET_HDR. With such a --tun-fd, this option only stops the
+    /// large packets that come from the kernel.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    #[serde(default)]
+    pub no_offload: bool,
+
     /// UDP timeout in seconds
     #[arg(long, value_name = "seconds", default_value = "10")]
     pub udp_timeout: u64,
@@ -263,6 +274,8 @@ impl Default for Args {
             tcp_timeout: 600,
             tcp_mss: None,
             socks5_pipeline: false,
+            #[cfg(target_os = "linux")]
+            no_offload: false,
             udp_timeout: 10,
             verbosity: log::LevelFilter::Info,
             virtual_dns_pool: IpCidr::from_str("198.18.0.0/15").unwrap(),
@@ -339,6 +352,12 @@ impl Args {
 
     pub fn tun(&mut self, tun: String) -> &mut Self {
         self.tun = Some(tun);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn no_offload(&mut self, no_offload: bool) -> &mut Self {
+        self.no_offload = no_offload;
         self
     }
 

@@ -272,7 +272,8 @@ Options:
       --tun-netmask <MASK>                 IPv4 netmask for --tun-ip (default: 255.255.255.0)
       --tap                                Use a TAP device (layer 2) instead of a TUN device (layer 3). tun2proxy then acts as the
                                            gateway of an Ethernet segment, to which e.g. virtual machines can be connected by means
-                                           of a bridge. A device passed by --tun-fd must have been opened with IFF_NO_PI
+                                           of a bridge. A device passed by --tun-fd must have been opened with IFF_NO_PI and
+                                           without IFF_VNET_HDR, as there are no offloads for TAP devices
       --dhcp                               Run a DHCP server on the TAP device, which assigns IPv4 addresses to the connected hosts
                                            and makes them use tun2proxy as their gateway and DNS server (requires --tap)
       --tun-fd <fd>                        File descriptor of the tun/tap interface. On Linux, the descriptor must have been opened
@@ -300,6 +301,11 @@ Options:
                                            waiting for its answer to each of them. That saves one round trip for each connection, or
                                            two with credentials, which matters if the proxy is far away. Some proxies cannot deal
                                            with it. The proxy must want the credentials if there are any in its URL
+      --no-offload                         Exchange only packets that fit into the MTU with the kernel. By default, large ones with
+                                           the data of many segments are exchanged as well, which makes transfers several times as
+                                           fast. That needs a kernel which supports it, and a --tun-fd has to be opened with
+                                           IFF_VNET_HDR. With such a --tun-fd, this option only stops the large packets that come
+                                           from the kernel
       --udp-timeout <seconds>              UDP timeout in seconds [default: 10]
   -v, --verbosity <level>                  Verbosity level [default: info] [possible values: off, error, warn, info, debug, trace]
       --daemonize                          Daemonize for unix family or run as Windows service
