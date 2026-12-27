@@ -153,10 +153,11 @@ fn tun_settings(args: &Args) -> std::io::Result<tproxy_config::TproxyArgs> {
 #[cfg(target_os = "linux")]
 pub(crate) fn tap_gateway(args: &Args) -> std::io::Result<crate::tap::Gateway> {
     use std::net::IpAddr::V4;
-    let V4(gateway) = tun_settings(args)?.tun_gateway else {
+    let settings = tun_settings(args)?;
+    let (V4(gateway), V4(netmask)) = (settings.tun_gateway, settings.tun_netmask) else {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected IPv4 settings"));
     };
-    Ok(crate::tap::Gateway::new(gateway))
+    Ok(crate::tap::Gateway::new(gateway, netmask))
 }
 
 /// Run the tun2proxy component with some arguments.
