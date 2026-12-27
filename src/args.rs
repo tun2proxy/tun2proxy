@@ -50,6 +50,15 @@ pub struct Args {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tun_netmask: Option<std::net::Ipv4Addr>,
 
+    /// Use a TAP device (layer 2) instead of a TUN device (layer 3).
+    /// tun2proxy then acts as the gateway of an Ethernet segment, to which
+    /// e.g. virtual machines can be connected by means of a bridge.
+    /// A device passed by --tun-fd must have been opened with IFF_NO_PI.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    #[serde(default)]
+    pub tap: bool,
+
     /// File descriptor of the tun interface
     #[cfg(unix)]
     #[arg(long, value_name = "fd", conflicts_with = "tun")]
@@ -200,6 +209,8 @@ impl Default for Args {
             tun_gateway: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             tun_netmask: None,
+            #[cfg(target_os = "linux")]
+            tap: false,
             #[cfg(unix)]
             tun_fd: None,
             #[cfg(unix)]

@@ -149,6 +149,16 @@ fn tun_settings(args: &Args) -> std::io::Result<tproxy_config::TproxyArgs> {
     Ok(settings.tun_ip(ip.into()).tun_gateway(gateway.into()))
 }
 
+/// Returns the gateway to act as on the TAP device.
+#[cfg(target_os = "linux")]
+pub(crate) fn tap_gateway(args: &Args) -> std::io::Result<crate::tap::Gateway> {
+    use std::net::IpAddr::V4;
+    let V4(gateway) = tun_settings(args)?.tun_gateway else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected IPv4 settings"));
+    };
+    Ok(crate::tap::Gateway::new(gateway))
+}
+
 /// Run the tun2proxy component with some arguments.
 pub async fn general_run_async(
     args: Args,
@@ -177,7 +187,16 @@ pub async fn general_run_async(
             .netmask(tproxy_args.tun_netmask)
             .mtu(tun_mtu)
             .up();
-        tun_config.destination(tproxy_args.tun_gateway);
+        #[cfg(target_os = "linux")]
+        let is_tap = args.tap;
+        #[cfg(not(target_os = "linux"))]
+        let is_tap = false;
+        if is_tap {
+            tun_config.layer(tun::Layer::L2);
+        } else {
+            // Only point-to-point links have a destination address.
+            tun_config.destination(tproxy_args.tun_gateway);
+        }
     }
 
     #[cfg(unix)]
@@ -196,8 +215,9 @@ pub async fn general_run_async(
 
     #[cfg(target_os = "linux")]
     tun_config.platform_config(|cfg| {
+        // This header contains the IP version, which the tun crate cannot determine for Ethernet frames.
         #[allow(deprecated)]
-        cfg.packet_information(true);
+        cfg.packet_information(!args.tap);
         cfg.ensure_root_privileges(args.setup);
     });
 

@@ -59,6 +59,8 @@ mod proxy_handler;
 mod session_info;
 pub mod socket_transfer;
 mod socks;
+#[cfg(target_os = "linux")]
+mod tap;
 mod traffic_status;
 #[cfg(feature = "udpgw")]
 pub mod udpgw;
@@ -376,6 +378,15 @@ where
     ipstack_config.with_tcp_config(tcp_cfg);
     ipstack_config.udp_timeout(std::time::Duration::from_secs(args.udp_timeout));
 
+    #[cfg(target_os = "linux")]
+    let mut ip_stack = if args.tap {
+        let device = tap::TapDevice::new(device, mtu, general_api::tap_gateway(&args)?);
+        ipstack::IpStack::new(ipstack_config, device)
+    } else {
+        ipstack::IpStack::new(ipstack_config, device)
+    };
+
+    #[cfg(not(target_os = "linux"))]
     let mut ip_stack = ipstack::IpStack::new(ipstack_config, device);
 
     #[cfg(feature = "udpgw")]

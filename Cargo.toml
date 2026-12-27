@@ -98,6 +98,9 @@ jni = { version = "0.22.4", default-features = false }
 
 [target.'cfg(target_os="linux")'.dependencies]
 bincode-next = { version = "3.2.1", optional = true }
+etherparse = { version = "0.21.2", default-features = false, features = [
+    "std",
+] }
 tokio = { version = "1.54.2", default-features = false, optional = true, features = [
     "process",
 ] }
