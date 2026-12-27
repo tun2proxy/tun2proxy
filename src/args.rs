@@ -59,6 +59,14 @@ pub struct Args {
     #[serde(default)]
     pub tap: bool,
 
+    /// Run a DHCP server on the TAP device, which assigns IPv4 addresses to
+    /// the connected hosts and makes them use tun2proxy as their gateway and
+    /// DNS server (requires --tap).
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "tap")]
+    #[serde(default)]
+    pub dhcp: bool,
+
     /// File descriptor of the tun interface
     #[cfg(unix)]
     #[arg(long, value_name = "fd", conflicts_with = "tun")]
@@ -211,6 +219,8 @@ impl Default for Args {
             tun_netmask: None,
             #[cfg(target_os = "linux")]
             tap: false,
+            #[cfg(target_os = "linux")]
+            dhcp: false,
             #[cfg(unix)]
             tun_fd: None,
             #[cfg(unix)]

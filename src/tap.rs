@@ -1,8 +1,9 @@
 //! Adapter that lets the IP stack, which only handles IP packets, work on a TAP device, which carries Ethernet frames.
 
+use crate::dhcp::{self, DhcpServer};
 use etherparse::{
-    ArpEthIpv4Packet, ArpOperation, ArpPacketSlice, EtherType, Ethernet2Header, Icmpv6Slice, Icmpv6Type, IpNumber, IpSlice, Ipv6Slice,
-    PacketBuilder,
+    ArpEthIpv4Packet, ArpOperation, ArpPacketSlice, EtherType, Ethernet2Header, Icmpv6Slice, Icmpv6Type, IpNumber, IpSlice, Ipv4Slice,
+    Ipv6Slice, PacketBuilder, UdpSlice,
     icmpv6::{Icmpv6PayloadSlice, NeighborAdvertisementHeader},
 };
 use hashlink::LruCache;
@@ -10,18 +11,20 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::Pin,
     task::{Context, Poll, ready},
+    time::Instant,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     task::coop,
 };
 
-type MacAddr = [u8; 6];
+pub(crate) type MacAddr = [u8; 6];
 
 /// Bounds the memory that hosts can take up by sending packets from made-up addresses.
 const MAX_NEIGHBORS: usize = 4096;
 /// Neighbor discovery messages with any other hop limit may come from outside of the segment and are invalid.
 const NDP_HOP_LIMIT: u8 = 255;
+const TTL: u8 = 64;
 
 /// Wraps a TAP device such that IP packets can be read from and written to it as if it were a TUN device.
 pub(crate) struct TapDevice<D> {
@@ -121,10 +124,11 @@ pub(crate) struct Gateway {
     /// MAC addresses of the hosts that have sent packets, by their IP address. As the IP stack only ever replies to packets,
     /// there is no need to look up the MAC address of any other host.
     neighbors: LruCache<IpAddr, MacAddr>,
+    dhcp: Option<DhcpServer>,
 }
 
 impl Gateway {
-    pub(crate) fn new(ip: Ipv4Addr, netmask: Ipv4Addr) -> Self {
+    pub(crate) fn new(ip: Ipv4Addr, netmask: Ipv4Addr, dhcp: Option<DhcpServer>) -> Self {
         // Derive a locally administered address from the IP address, such that the ARP caches of other hosts remain valid when
         // tun2proxy is restarted.
         let [a, b, c, d] = ip.octets();
@@ -135,6 +139,7 @@ impl Gateway {
             netmask,
             mac,
             neighbors: LruCache::new(MAX_NEIGHBORS),
+            dhcp,
         }
     }
 
@@ -157,6 +162,11 @@ impl Gateway {
         {
             let advertisement = self.answer_neighbor_solicitation(ethernet.source, ip.header().source_addr(), target);
             return advertisement.map(Received::Reply);
+        }
+        if let IpSlice::Ipv4(ip) = &ip
+            && let Some(message) = self.dhcp_message(ip)
+        {
+            return self.answer_dhcp(message).map(Received::Reply);
         }
         // Broadcast and multicast packets are meant for the hosts on the segment, so do not forward them.
         if is_multicast {
@@ -228,6 +238,27 @@ impl Gateway {
         builder.write(&mut frame, &payload).ok()?;
         Some(frame)
     }
+
+    /// Returns the DHCP message if the packet contains one for the DHCP server.
+    fn dhcp_message<'a>(&self, ip: &Ipv4Slice<'a>) -> Option<&'a [u8]> {
+        self.dhcp.as_ref()?;
+        let (destination, payload) = (ip.header().destination_addr(), ip.payload());
+        if payload.ip_number != IpNumber::UDP || payload.fragmented || !(destination.is_broadcast() || destination == self.ip) {
+            return None;
+        }
+        let udp = UdpSlice::from_slice(payload.payload).ok()?;
+        (udp.destination_port() == dhcp::SERVER_PORT).then(|| udp.payload())
+    }
+
+    fn answer_dhcp(&mut self, message: &[u8]) -> Option<Vec<u8>> {
+        let reply = self.dhcp.as_mut()?.answer(message, Instant::now())?;
+        let mut frame = Vec::new();
+        let builder = PacketBuilder::ethernet2(self.mac, reply.mac)
+            .ipv4(self.ip.octets(), reply.ip.octets(), TTL)
+            .udp(dhcp::SERVER_PORT, dhcp::CLIENT_PORT);
+        builder.write(&mut frame, &reply.message).ok()?;
+        Some(frame)
+    }
 }
 
 /// Returns the address that a neighbor solicitation (RFC 4861) asks for if the packet is one.
@@ -245,14 +276,14 @@ fn solicited_address(ip: &Ipv6Slice) -> Option<Ipv6Addr> {
     }
 }
 
-fn format_mac(mac: &MacAddr) -> String {
+pub(crate) fn format_mac(mac: &MacAddr) -> String {
     mac.map(|byte| format!("{byte:02x}")).join(":")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use etherparse::{PacketHeaders, TransportHeader};
+    use etherparse::{NetHeaders, PacketHeaders, TransportHeader};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
@@ -264,7 +295,7 @@ mod tests {
     const BROADCAST_MAC: MacAddr = [0xff; 6];
 
     fn gateway() -> Gateway {
-        Gateway::new(GATEWAY, NETMASK)
+        Gateway::new(GATEWAY, NETMASK, None)
     }
 
     /// Returns a UDP packet between two addresses of the same family in a frame from the host.
@@ -441,6 +472,49 @@ mod tests {
         let mut frame = neighbor_solicitation("fd00::2", "2001:db8::1", NDP_HOP_LIMIT);
         *frame.last_mut().unwrap() ^= 1; // invalidates the checksum
         assert_eq!(gateway().receive(&frame), None);
+    }
+
+    #[test]
+    fn dhcp_messages_are_answered_only_by_the_dhcp_server() {
+        let discover = |destination_mac, destination: Ipv4Addr| {
+            let mut message = vec![0; 236];
+            message[..3].copy_from_slice(&[1, 1, 6]);
+            message[28..34].copy_from_slice(&HOST_MAC);
+            message.extend_from_slice(&[99, 130, 83, 99, 53, 1, 1, 255]);
+            let mut frame = Vec::new();
+            PacketBuilder::ethernet2(HOST_MAC, destination_mac)
+                .ipv4([0; 4], destination.octets(), 64)
+                .udp(dhcp::CLIENT_PORT, dhcp::SERVER_PORT)
+                .write(&mut frame, &message)
+                .unwrap();
+            frame
+        };
+        let broadcast = discover(BROADCAST_MAC, Ipv4Addr::BROADCAST);
+        assert_eq!(gateway().receive(&broadcast), None);
+
+        let dhcp = DhcpServer::new(GATEWAY, HOST, NETMASK, 1500);
+        let mut gateway = Gateway::new(GATEWAY, NETMASK, Some(dhcp));
+        for frame in [broadcast, discover(GATEWAY_MAC, GATEWAY)] {
+            let reply = reply(gateway.receive(&frame)).unwrap();
+            let headers = PacketHeaders::from_ethernet_slice(&reply).unwrap();
+            let ethernet = headers.link.unwrap().ethernet2().unwrap();
+            assert_eq!((ethernet.source, ethernet.destination), (GATEWAY_MAC, HOST_MAC));
+            let Some(TransportHeader::Udp(udp)) = headers.transport else {
+                panic!("expected a UDP packet");
+            };
+            assert_eq!((udp.source_port, udp.destination_port), (dhcp::SERVER_PORT, dhcp::CLIENT_PORT));
+            let Some(NetHeaders::Ipv4(ip, _)) = headers.net else {
+                panic!("expected an IPv4 packet");
+            };
+            assert_eq!(ip.source, GATEWAY.octets());
+        }
+        // This does not affect other packets to the gateway, such as DNS queries, and DHCP servers beyond the proxy.
+        for frame in [
+            udp_frame(GATEWAY_MAC, "10.0.0.2", "10.0.0.1"),
+            discover(GATEWAY_MAC, Ipv4Addr::new(192, 0, 2, 1)),
+        ] {
+            assert!(matches!(gateway.receive(&frame), Some(Received::Packet(_))));
+        }
     }
 
     #[tokio::test]

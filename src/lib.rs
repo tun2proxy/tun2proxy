@@ -48,6 +48,8 @@ pub const FORCE_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 
 mod android;
 mod args;
+#[cfg(target_os = "linux")]
+mod dhcp;
 mod directions;
 mod dns;
 mod dump_logger;
@@ -380,7 +382,7 @@ where
 
     #[cfg(target_os = "linux")]
     let mut ip_stack = if args.tap {
-        let device = tap::TapDevice::new(device, mtu, general_api::tap_gateway(&args)?);
+        let device = tap::TapDevice::new(device, mtu, general_api::tap_gateway(&args, mtu)?);
         ipstack::IpStack::new(ipstack_config, device)
     } else {
         ipstack::IpStack::new(ipstack_config, device)

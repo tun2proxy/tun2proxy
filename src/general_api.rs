@@ -111,6 +111,10 @@ pub fn general_run_for_api(args: Args, tun_mtu: u16, packet_information: bool) -
 fn tun_settings(args: &Args) -> std::io::Result<tproxy_config::TproxyArgs> {
     use std::io::{Error, ErrorKind::InvalidInput};
     let mut settings = tproxy_config::TproxyArgs::new();
+    #[cfg(target_os = "linux")]
+    if args.dhcp && !args.tap {
+        return Err(Error::new(InvalidInput, "--dhcp requires --tap"));
+    }
     let (ip, gateway) = match (args.tun_ip, args.tun_gateway) {
         (None, None) if args.tun_netmask.is_none() => return Ok(settings),
         (Some(ip), Some(gateway)) => (ip, gateway),
@@ -146,18 +150,23 @@ fn tun_settings(args: &Args) -> std::io::Result<tproxy_config::TproxyArgs> {
             return Err(Error::new(InvalidInput, "invalid TUN host address"));
         }
     }
+    #[cfg(target_os = "linux")]
+    if args.dhcp && !mask < 7 {
+        return Err(Error::new(InvalidInput, "--dhcp requires a subnet of at least 8 addresses"));
+    }
     Ok(settings.tun_ip(ip.into()).tun_gateway(gateway.into()))
 }
 
 /// Returns the gateway to act as on the TAP device.
 #[cfg(target_os = "linux")]
-pub(crate) fn tap_gateway(args: &Args) -> std::io::Result<crate::tap::Gateway> {
+pub(crate) fn tap_gateway(args: &Args, mtu: u16) -> std::io::Result<crate::tap::Gateway> {
     use std::net::IpAddr::V4;
     let settings = tun_settings(args)?;
-    let (V4(gateway), V4(netmask)) = (settings.tun_gateway, settings.tun_netmask) else {
+    let (V4(tap_ip), V4(gateway), V4(netmask)) = (settings.tun_ip, settings.tun_gateway, settings.tun_netmask) else {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected IPv4 settings"));
     };
-    Ok(crate::tap::Gateway::new(gateway, netmask))
+    let dhcp = args.dhcp.then(|| crate::dhcp::DhcpServer::new(gateway, tap_ip, netmask, mtu));
+    Ok(crate::tap::Gateway::new(gateway, netmask, dhcp))
 }
 
 /// Run the tun2proxy component with some arguments.
@@ -426,6 +435,25 @@ mod tun_settings_tests {
         ] {
             let args = parse(&["--tun-ip", "192.0.2.33", "--tun-gateway", gateway, "--tun-netmask", mask]).unwrap();
             assert!(tun_settings(&args).is_err(), "{gateway} {mask}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dhcp_requires_a_tap_device_and_addresses_to_lease() {
+        assert!(parse(&["--dhcp"]).is_err());
+        assert!(
+            tun_settings(&Args {
+                dhcp: true,
+                ..Args::default()
+            })
+            .is_err()
+        );
+        assert!(tun_settings(&parse(&["--tap", "--dhcp"]).unwrap()).is_ok());
+        for (mask, is_sufficient) in [("255.255.255.248", true), ("255.255.255.252", false)] {
+            let subnet = ["--tun-ip", "192.0.2.2", "--tun-gateway", "192.0.2.1", "--tun-netmask", mask];
+            let args = parse(&[&["--tap", "--dhcp"], &subnet[..]].concat()).unwrap();
+            assert_eq!(tun_settings(&args).is_ok(), is_sufficient, "{mask}");
         }
     }
 }
