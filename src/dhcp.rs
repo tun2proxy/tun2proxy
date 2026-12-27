@@ -35,6 +35,7 @@ const DECLINE: u8 = 4;
 const ACK: u8 = 5;
 const NAK: u8 = 6;
 const RELEASE: u8 = 7;
+const INFORM: u8 = 8;
 
 /// Option codes (RFC 2132).
 mod option {
@@ -198,6 +199,7 @@ impl DhcpServer {
                 lease.expiry = now;
                 None
             }
+            INFORM => Some(self.reply(&request, ACK, None)),
             _ => None,
         }
     }
@@ -506,6 +508,18 @@ mod tests {
 
         assert!(server.answer(&message(MAC, RELEASE, ip, &[]), now).is_none());
         assert!(request(&mut server, OTHER_MAC, ip, now));
+    }
+
+    #[test]
+    fn configured_client_gets_information_without_a_lease() {
+        let mut server = server();
+        let ip = Ipv4Addr::new(10, 0, 0, 2);
+        let ack = server.answer(&message(MAC, INFORM, ip, &[]), Instant::now()).unwrap();
+        assert_eq!((message_type(&ack), assigned_ip(&ack)), (ACK, UNSPECIFIED));
+        assert_eq!((ack.ip, ack.mac), (ip, MAC));
+        assert_eq!(options(&ack)[&option::DNS_SERVER], GATEWAY.octets());
+        assert!(!options(&ack).contains_key(&option::LEASE_TIME));
+        assert!(server.leases.is_empty());
     }
 
     #[test]
