@@ -327,11 +327,20 @@ async fn connect_to_proxy(connector: &ProxyConnector, peer: SocketAddr) -> std::
     create_tcp_stream(connector, peer).await
 }
 
+/// Connects to the proxy over TCP.
+///
+/// The sizes of the socket's buffers are up to the kernel. It adapts them to the connection, but not any more once they
+/// have been set.
 async fn create_tcp_stream(connector: &ProxyConnector, peer: SocketAddr) -> std::io::Result<TcpStream> {
-    match &connector.socket_queue {
+    let stream = match &connector.socket_queue {
         None => TcpStream::connect(peer).await,
         Some(queue) => queue.recv_tcp(peer.ip().into()).await?.connect(peer).await,
+    }?;
+    // The client has decided already whether small segments should wait for the ACK of the previous ones.
+    if let Err(err) = stream.set_nodelay(true) {
+        log::debug!("cannot send small segments to {peer} at once: {err}");
     }
+    Ok(stream)
 }
 
 async fn create_udp_stream(connector: &ProxyConnector, peer: SocketAddr) -> std::io::Result<UdpStream> {
