@@ -1,9 +1,13 @@
 //! Adapter that lets the IP stack, which only handles IP packets, work on a TAP device, which carries Ethernet frames.
 
-use etherparse::{ArpEthIpv4Packet, ArpOperation, ArpPacketSlice, EtherType, Ethernet2Header, IpSlice, PacketBuilder};
+use etherparse::{
+    ArpEthIpv4Packet, ArpOperation, ArpPacketSlice, EtherType, Ethernet2Header, Icmpv6Slice, Icmpv6Type, IpNumber, IpSlice, Ipv6Slice,
+    PacketBuilder,
+    icmpv6::{Icmpv6PayloadSlice, NeighborAdvertisementHeader},
+};
 use hashlink::LruCache;
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -16,6 +20,8 @@ type MacAddr = [u8; 6];
 
 /// Bounds the memory that hosts can take up by sending packets from made-up addresses.
 const MAX_NEIGHBORS: usize = 4096;
+/// Neighbor discovery messages with any other hop limit may come from outside of the segment and are invalid.
+const NDP_HOP_LIMIT: u8 = 255;
 
 /// Wraps a TAP device such that IP packets can be read from and written to it as if it were a TUN device.
 pub(crate) struct TapDevice<D> {
@@ -146,6 +152,12 @@ impl Gateway {
             return None;
         }
         let ip = IpSlice::from_slice(payload).ok()?;
+        if let IpSlice::Ipv6(ip) = &ip
+            && let Some(target) = solicited_address(ip)
+        {
+            let advertisement = self.answer_neighbor_solicitation(ethernet.source, ip.header().source_addr(), target);
+            return advertisement.map(Received::Reply);
+        }
         // Broadcast and multicast packets are meant for the hosts on the segment, so do not forward them.
         if is_multicast {
             return None;
@@ -192,6 +204,44 @@ impl Gateway {
         let builder = PacketBuilder::ethernet2(self.mac, request.sender_mac).arp(reply.into());
         builder.write(&mut frame).ok()?;
         Some(frame)
+    }
+
+    /// Answers a request for the MAC address of an IPv6 address. As with IPv4, this claims the addresses outside of the subnet.
+    fn answer_neighbor_solicitation(&self, mac: MacAddr, source: Ipv6Addr, target: Ipv6Addr) -> Option<Vec<u8>> {
+        // The subnet is not configured, but always makes up the first half of the address (RFC 4291).
+        let is_on_link = target.is_unicast_link_local() || target.octets()[..8] == source.octets()[..8];
+        // Without a source address, a host only checks that nobody else has the address that it is about to use (RFC 4862).
+        if is_on_link || source.is_unspecified() || target.is_multicast() {
+            return None;
+        }
+        let header = NeighborAdvertisementHeader {
+            router: true,
+            solicited: true,
+            r#override: false, // in case that the address does belong to a host on the segment
+        };
+        const TARGET_LINK_LAYER_ADDRESS: [u8; 2] = [2, 1]; // type and length in units of 8 bytes
+        let payload = [&target.octets()[..], &TARGET_LINK_LAYER_ADDRESS, &self.mac].concat();
+        let mut frame = Vec::new();
+        let builder = PacketBuilder::ethernet2(self.mac, mac)
+            .ipv6(target.octets(), source.octets(), NDP_HOP_LIMIT)
+            .icmpv6(Icmpv6Type::NeighborAdvertisement(header));
+        builder.write(&mut frame, &payload).ok()?;
+        Some(frame)
+    }
+}
+
+/// Returns the address that a neighbor solicitation (RFC 4861) asks for if the packet is one.
+fn solicited_address(ip: &Ipv6Slice) -> Option<Ipv6Addr> {
+    let (header, payload) = (ip.header(), ip.payload());
+    if payload.ip_number != IpNumber::IPV6_ICMP || header.hop_limit() != NDP_HOP_LIMIT {
+        return None;
+    }
+    let icmp = Icmpv6Slice::from_slice(payload.payload).ok()?;
+    match icmp.payload_slice().ok()? {
+        Icmpv6PayloadSlice::NeighborSolicitation(solicitation) if icmp.is_checksum_valid(header.source(), header.destination()) => {
+            Some(solicitation.target_address())
+        }
+        _ => None,
     }
 }
 
@@ -241,6 +291,18 @@ mod tests {
         let mut frame = Vec::new();
         let builder = PacketBuilder::ethernet2(HOST_MAC, BROADCAST_MAC).arp(request.into());
         builder.write(&mut frame).unwrap();
+        frame
+    }
+
+    fn neighbor_solicitation(source: &str, target: &str, hop_limit: u8) -> Vec<u8> {
+        let (source, target): (Ipv6Addr, Ipv6Addr) = (source.parse().unwrap(), target.parse().unwrap());
+        let group: Ipv6Addr = "ff02::1:ff00:1".parse().unwrap();
+        let mut frame = Vec::new();
+        PacketBuilder::ethernet2(HOST_MAC, [0x33, 0x33, 0xff, 0, 0, 1])
+            .ipv6(source.octets(), group.octets(), hop_limit)
+            .icmpv6(Icmpv6Type::NeighborSolicitation)
+            .write(&mut frame, &target.octets())
+            .unwrap();
         frame
     }
 
@@ -295,6 +357,7 @@ mod tests {
             udp_frame(GATEWAY_MAC, "10.0.0.2", "192.0.2.1"),
             udp_frame(GATEWAY_MAC, "fd00::2", "2001:db8::1"),
             arp_request("10.0.0.2", "10.0.0.1"),
+            neighbor_solicitation("fd00::2", "2001:db8::1", NDP_HOP_LIMIT),
         ] {
             assert!(gateway().receive(&frame).is_some());
             for len in 0..frame.len() {
@@ -333,6 +396,50 @@ mod tests {
     fn arp_replies_are_not_answered() {
         let mut frame = arp_request("10.0.0.2", "10.0.0.1");
         frame[Ethernet2Header::LEN + 7] = 2; // operation
+        assert_eq!(gateway().receive(&frame), None);
+    }
+
+    #[test]
+    fn neighbor_solicitations_are_answered_for_other_subnets() {
+        for (source, target, is_claimed) in [
+            ("fd00::2", "2001:db8::1", true),
+            ("fe80::2", "2001:db8::1", true),
+            ("fd00::2", "fd00::3", false),
+            ("fe80::2", "fe80::3", false),
+            ("fd00::2", "fe80::3", false),
+            ("fd00::2", "ff02::1", false),
+            ("::", "2001:db8::1", false),
+        ] {
+            let reply = reply(gateway().receive(&neighbor_solicitation(source, target, NDP_HOP_LIMIT)));
+            assert_eq!(reply.is_some(), is_claimed, "{source} asks for {target}");
+            let Some(reply) = reply else { continue };
+            let (ethernet, packet) = Ethernet2Header::from_slice(&reply).unwrap();
+            assert_eq!((ethernet.source, ethernet.destination), (GATEWAY_MAC, HOST_MAC));
+            let ip = Ipv6Slice::from_slice(packet).unwrap();
+            assert_eq!(ip.header().source_addr().to_string(), target);
+            assert_eq!(ip.header().destination_addr().to_string(), source);
+            assert_eq!(ip.header().hop_limit(), NDP_HOP_LIMIT);
+            let icmp = Icmpv6Slice::from_slice(ip.payload().payload).unwrap();
+            assert!(icmp.is_checksum_valid(ip.header().source(), ip.header().destination()));
+            let flags = NeighborAdvertisementHeader {
+                router: true,
+                solicited: true,
+                r#override: false,
+            };
+            assert_eq!(icmp.icmp_type(), Icmpv6Type::NeighborAdvertisement(flags));
+            let Icmpv6PayloadSlice::NeighborAdvertisement(advertisement) = icmp.payload_slice().unwrap() else {
+                panic!("expected a neighbor advertisement");
+            };
+            assert_eq!(advertisement.target_address().to_string(), target);
+            assert_eq!(advertisement.options(), [&[2, 1][..], &GATEWAY_MAC].concat());
+        }
+    }
+
+    #[test]
+    fn invalid_neighbor_solicitations_are_ignored() {
+        assert_eq!(gateway().receive(&neighbor_solicitation("fd00::2", "2001:db8::1", 254)), None);
+        let mut frame = neighbor_solicitation("fd00::2", "2001:db8::1", NDP_HOP_LIMIT);
+        *frame.last_mut().unwrap() ^= 1; // invalidates the checksum
         assert_eq!(gateway().receive(&frame), None);
     }
 
