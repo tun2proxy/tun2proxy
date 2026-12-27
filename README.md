@@ -24,6 +24,7 @@ A tunnel interface for HTTP and SOCKS proxies on Linux, Android, macOS, iOS and 
 - Native support for proxying DNS over TCP
 - UdpGW (UDP gateway) support for UDP over TCP, see the [wiki](https://github.com/tun2proxy/tun2proxy/wiki/UDP-gateway-feature) for more information
 - Session info embedding for per-app routing on Android (see below)
+- TAP device (layer 2) support on Linux with an optional DHCP server, e.g. for virtual machines (see [below](#tap-devices))
 
 ## Session Info for Per-App Routing (Android)
 
@@ -189,6 +190,54 @@ you can execute the following command. The routes will be automatically deleted 
 sudo ip link del tun0
 ```
 
+## TAP Devices
+
+On Linux, tun2proxy can use a TAP device (layer 2) instead of a TUN device (layer 3) by means of `--tap`. It then acts as
+the gateway of an Ethernet segment, to which you can connect virtual machines or containers through a bridge. With
+`--dhcp`, it also runs a DHCP server, so that they do not have to be configured manually:
+
+```shell
+# Create a TAP device for tun2proxy and connect it to a bridge.
+sudo ip tuntap add name tap0 mode tap
+sudo ip link add name br0 type bridge
+sudo ip link set tap0 master br0 up
+sudo ip link set br0 up
+
+./target/release/tun2proxy-bin --tun tap0 --tap --dhcp --dns virtual --proxy "$PROXY_TYPE://$PROXY_IP:$PROXY_PORT"
+```
+
+Then connect the virtual machines to the bridge `br0`. In the case of QEMU, each of them needs another TAP device and
+another MAC address, because QEMU uses the same one for all virtual machines by default:
+
+```shell
+sudo ip tuntap add name vm0 mode tap
+sudo ip link set vm0 master br0 up
+qemu-system-x86_64 -netdev tap,id=net0,ifname=vm0,script=no,downscript=no \
+	-device virtio-net-pci,netdev=net0,mac=52:54:00:00:00:01 # ...
+```
+
+If the virtual machines do not get an address, the firewall of the machine that runs tun2proxy may be dropping their
+packets. Older versions of Docker, for example, apply their firewall rules to all bridges. In this case, allow the
+traffic on the bridge:
+
+```shell
+sudo iptables -I FORWARD -i br0 -o br0 -j ACCEPT
+```
+
+By default, tun2proxy is the gateway `10.0.0.1` of the subnet `10.0.0.0/24`. The DHCP server assigns all other addresses
+except for `10.0.0.33`, which is reserved for the machine that runs tun2proxy. If you want to reach the virtual machines
+from there, assign it to the bridge. Use `--tun-ip`, `--tun-gateway` and `--tun-netmask` to choose another subnet.
+
+- Do not use `--dhcp` if there already is a DHCP server on the segment, e.g. because the bridge contains a physical
+  interface.
+- Hosts that do not use DHCP need a static address, with tun2proxy as their gateway and DNS server. The DHCP server does
+  not know these addresses, but it only assigns the first 4096 addresses of the subnet. To avoid conflicts, choose a
+  larger subnet, e.g. by means of `--tun-netmask 255.255.0.0`, and take static addresses from its end.
+- IPv6 is not configured automatically. Hosts need a static address and a default route without a gateway, such as
+  `ip -6 route add default dev eth0`.
+
+`--tap` also works in combination with `--setup`, which routes the traffic of the machine itself through the TAP device.
+
 ## CLI
 
 ```
@@ -209,6 +258,11 @@ Options:
       --tun-ip <IP>                        IPv4 address of the TUN adapter (requires --tun-gateway)
       --tun-gateway <IP>                   IPv4 gateway of the TUN adapter (requires --tun-ip)
       --tun-netmask <MASK>                 IPv4 netmask for --tun-ip (default: 255.255.255.0)
+      --tap                                Use a TAP device (layer 2) instead of a TUN device (layer 3). tun2proxy then acts as the
+                                           gateway of an Ethernet segment, to which e.g. virtual machines can be connected by means
+                                           of a bridge. A device passed by --tun-fd must have been opened with IFF_NO_PI
+      --dhcp                               Run a DHCP server on the TAP device, which assigns IPv4 addresses to the connected hosts
+                                           and makes them use tun2proxy as their gateway and DNS server (requires --tap)
       --tun-fd <fd>                        File descriptor of the tun interface
       --close-fd-on-drop <BOOL>            Close the received file descriptor on drop (requires --tun-fd) [possible values: true,
                                            false]
