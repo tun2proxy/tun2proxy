@@ -2,8 +2,8 @@
 
 These tests are meant to run inside the `tests` container of tests/compose.yaml, which provides
 SOCKS4, SOCKS5 and HTTP proxies, a DNS server and a web server that is only reachable through
-the proxies. Each test starts tun2proxy with `--setup`, which reconfigures the container's
-routes and DNS, and fetches a page from the web server.
+the proxies. Each test starts tun2proxy, usually with `--setup`, which reconfigures the
+container's routes and DNS, and fetches a page from the web server.
 """
 import glob
 import itertools
@@ -72,6 +72,15 @@ def fetch(ip_version, timeout=10.0):
             time.sleep(0.5)
 
 
+def run_script(script, *prefix):
+    """Run a shell script, of which each command must succeed, and return its output.
+
+    The prefix is a command that runs the shell, e.g. in another namespace.
+    """
+    return subprocess.run([*prefix, 'sh', '-ec', script], check=True, stdout=subprocess.PIPE, text=True, timeout=30,
+                          cwd=os.path.dirname(os.path.abspath(__file__))).stdout
+
+
 def stop(proc):
     if proc.poll() is not None:
         return
@@ -86,8 +95,9 @@ def stop(proc):
 
 class Tun2ProxyTest(unittest.TestCase):
     @staticmethod
-    def _test(ip_version, dns, proxy_var):
-        additional = ['-6'] if ip_version == 6 else []
+    def _test(ip_version, dns, proxy_var, *additional):
+        if ip_version == 6:
+            additional += ('-6',)
         p = subprocess.Popen(
             [get_tool_path(), '--proxy', os.environ[proxy_var], '--setup', '-v', 'trace', '--dns', dns,
              '--dns-addr', os.environ['DNS_SERVER'], *additional])
@@ -134,6 +144,45 @@ class Tun2ProxyTest(unittest.TestCase):
                     os.killpg(p.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+    def test_tap_setup(self):
+        """With `--tap --setup`, the traffic of the machine itself goes through a TAP device."""
+        for ip_version in (4, 6) if ipv6_enabled() else (4,):
+            with self.subTest(ip_version=ip_version):
+                # With virtual DNS, even the web server that only supports IPv6 would be accessed over IPv4.
+                self._test(ip_version, 'over-tcp', 'SOCKS5_PROXY', '--tap')
+
+    def test_dhcp(self):
+        """A host that is connected to the TAP device by a bridge can configure itself through DHCP.
+
+        The host is a network namespace that is connected to nothing but the bridge. Hence, it
+        can only fetch the page if it has obtained an address, a gateway and a DNS server.
+        """
+        self.addCleanup(run_script, 'ip netns del host; ip link del tap0; ip link del br0')
+        run_script('''
+            ip netns add host
+            ip link add name br0 type bridge
+            ip tuntap add name tap0 mode tap
+            ip link add name veth0 type veth peer name eth0 netns host
+            ip link set tap0 master br0 up
+            ip link set veth0 master br0 up
+            ip link set br0 up
+        ''')
+        p = subprocess.Popen(
+            [get_tool_path(), '--proxy', os.environ['SOCKS5_PROXY'], '--tun', 'tap0', '--tap', '--dhcp', '-v', 'trace',
+             '--dns', 'virtual'])
+        self.addCleanup(stop, p)
+        time.sleep(1)
+        assert p.poll() is None, 'tun2proxy exited with code %s' % p.returncode
+        body = run_script('''
+            # The DHCP client writes the address of the DNS server to /etc/resolv.conf.
+            mount -t tmpfs tmpfs /mnt
+            touch /mnt/resolv.conf
+            mount --bind /mnt/resolv.conf /etc/resolv.conf
+            udhcpc -i eth0 -f -n -q >&2
+            python3 -c 'import tests; print(tests.fetch(4))'
+        ''', 'nsenter', '--net=/run/netns/host', 'unshare', '--mount')
+        self.assertEqual(body.strip(), EXPECTED_BODY)
 
     def test_generated_test_names_match_invoked_configuration(self):
         Tun2ProxyTest.add_tests()
