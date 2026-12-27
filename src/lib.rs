@@ -446,7 +446,7 @@ where
 
     use socks5_impl::protocol::Version::{V4, V5};
     let mgr: Arc<dyn ProxyHandlerManager> = match args.proxy.proxy_type {
-        ProxyType::Socks5 => Arc::new(SocksProxyManager::new(server_addr.unwrap(), V5, key)),
+        ProxyType::Socks5 => Arc::new(SocksProxyManager::new(server_addr.unwrap(), V5, key).pipelined(args.socks5_pipeline)),
         ProxyType::Socks4 => Arc::new(SocksProxyManager::new(server_addr.unwrap(), V4, key)),
         ProxyType::Http => Arc::new(HttpManager::new(server_addr.unwrap(), key)),
         ProxyType::None => Arc::new(NoProxyManager::new()),

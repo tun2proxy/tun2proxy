@@ -166,6 +166,13 @@ pub struct Args {
     #[arg(long, value_name = "bytes")]
     pub tcp_mss: Option<u16>,
 
+    /// Send the greeting, the credentials and the request to a SOCKS5 proxy at once, instead of waiting for its answer to
+    /// each of them. That saves one round trip for each connection, or two with credentials, which matters if the proxy
+    /// is far away. Some proxies cannot deal with it. The proxy must want the credentials if there are any in its URL.
+    #[arg(long)]
+    #[serde(default)]
+    pub socks5_pipeline: bool,
+
     /// UDP timeout in seconds
     #[arg(long, value_name = "seconds", default_value = "10")]
     pub udp_timeout: u64,
@@ -255,6 +262,7 @@ impl Default for Args {
             mtu: tun::DEFAULT_MTU,
             tcp_timeout: 600,
             tcp_mss: None,
+            socks5_pipeline: false,
             udp_timeout: 10,
             verbosity: log::LevelFilter::Info,
             virtual_dns_pool: IpCidr::from_str("198.18.0.0/15").unwrap(),
@@ -331,6 +339,11 @@ impl Args {
 
     pub fn tun(&mut self, tun: String) -> &mut Self {
         self.tun = Some(tun);
+        self
+    }
+
+    pub fn socks5_pipeline(&mut self, socks5_pipeline: bool) -> &mut Self {
+        self.socks5_pipeline = socks5_pipeline;
         self
     }
 

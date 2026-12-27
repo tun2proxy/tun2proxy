@@ -35,6 +35,8 @@ struct SocksProxyImpl {
     credentials: Option<UserKey>,
     command: Command,
     udp_associate: Option<SocketAddr>,
+    /// Whether everything for the SOCKS5 server goes out at once, without waiting for its answers in between.
+    is_pipelined: bool,
 }
 
 impl SocksProxyImpl {
@@ -45,6 +47,7 @@ impl SocksProxyImpl {
         credentials: Option<UserKey>,
         version: Version,
         command: Command,
+        is_pipelined: bool,
     ) -> Result<Self> {
         let mut result = Self {
             server_addr,
@@ -59,6 +62,7 @@ impl SocksProxyImpl {
             credentials,
             command,
             udp_associate: None,
+            is_pipelined,
         };
         result.send_client_hello()?;
         Ok(result)
@@ -98,6 +102,9 @@ impl SocksProxyImpl {
     }
 
     fn send_client_hello_socks5(&mut self) -> Result<(), Error> {
+        if self.is_pipelined {
+            return self.send_all_socks5();
+        }
         let credentials = &self.credentials;
         let mut methods = vec![AuthMethod::NoAuth, AuthMethod::from(4_u8), AuthMethod::from(100_u8)];
         if credentials.is_some() {
@@ -105,6 +112,24 @@ impl SocksProxyImpl {
         }
         handshake::Request::new(methods).write_to_stream(&mut self.server_outbuf)?;
         Ok(())
+    }
+
+    /// What follows the greeting depends on the method that the server chooses. So there is only one to choose from.
+    fn send_all_socks5(&mut self) -> Result<(), Error> {
+        handshake::Request::new(vec![self.pipelined_method()]).write_to_stream(&mut self.server_outbuf)?;
+        if self.credentials.is_some() {
+            self.send_auth_data()?;
+        }
+        self.send_request_socks5()?;
+        Ok(())
+    }
+
+    fn pipelined_method(&self) -> AuthMethod {
+        if self.credentials.is_some() {
+            AuthMethod::UserPass
+        } else {
+            AuthMethod::NoAuth
+        }
     }
 
     fn send_client_hello(&mut self) -> Result<(), Error> {
@@ -154,11 +179,15 @@ impl SocksProxyImpl {
         {
             return Err(crate::Error::from("SOCKS5 server requires an unsupported authentication method.").into());
         }
+        if self.is_pipelined && auth_method != self.pipelined_method() {
+            return Err(crate::Error::from("SOCKS5 server chose an authentication method that it was not offered.").into());
+        }
 
-        self.state = if auth_method == AuthMethod::UserPass {
-            SocksState::SendAuthData
-        } else {
-            SocksState::SendRequest
+        self.state = match (auth_method == AuthMethod::UserPass, self.is_pipelined) {
+            (true, false) => SocksState::SendAuthData,
+            (true, true) => SocksState::ReceiveAuthResponse,
+            (false, false) => SocksState::SendRequest,
+            (false, true) => SocksState::ReceiveResponse,
         };
         self.state_change()
     }
@@ -209,7 +238,11 @@ impl SocksProxyImpl {
         if response.status != password_method::Status::Succeeded {
             return Err(crate::Error::from(format!("SOCKS authentication failed: {:?}", response.status)).into());
         }
-        self.state = SocksState::SendRequest;
+        self.state = if self.is_pipelined {
+            SocksState::ReceiveResponse
+        } else {
+            SocksState::SendRequest
+        };
         self.state_change()
     }
 
@@ -353,6 +386,7 @@ pub(crate) struct SocksProxyManager {
     server: SocketAddr,
     credentials: Option<UserKey>,
     version: Version,
+    is_pipelined: bool,
 }
 
 #[async_trait::async_trait]
@@ -373,6 +407,7 @@ impl ProxyHandlerManager for SocksProxyManager {
             credentials,
             self.version,
             command,
+            self.is_pipelined,
         )?)))
     }
 }
@@ -383,7 +418,15 @@ impl SocksProxyManager {
             server,
             credentials,
             version,
+            is_pipelined: false,
         }
+    }
+
+    /// Sends the greeting, the credentials and the request to a SOCKS5 server at once, which saves the time for one or
+    /// two answers on the way. Not every server can deal with that.
+    pub(crate) fn pipelined(mut self, is_pipelined: bool) -> Self {
+        self.is_pipelined = is_pipelined;
+        self
     }
 }
 
@@ -393,17 +436,27 @@ mod tests {
     use crate::session_info::IpProtocol;
 
     fn socks5_handler() -> SocksProxyImpl {
+        handler(Some(UserKey::new("user", "password")), Command::Connect, false)
+    }
+
+    fn handler(credentials: Option<UserKey>, command: Command, is_pipelined: bool) -> SocksProxyImpl {
         let src = "127.0.0.1:12345".parse().unwrap();
         let dst = "192.0.2.1:443".parse().unwrap();
         SocksProxyImpl::new(
             "127.0.0.1:1080".parse().unwrap(),
             SessionInfo::new(src, dst, IpProtocol::Tcp),
             None,
-            Some(UserKey::new("user", "password")),
+            credentials,
             Version::V5,
-            Command::Connect,
+            command,
+            is_pipelined,
         )
         .unwrap()
+    }
+
+    /// What the handler has for the server.
+    fn take_output(handler: &mut SocksProxyImpl) -> Vec<u8> {
+        handler.server_outbuf.drain(..).collect()
     }
 
     async fn push_server_data(handler: &mut SocksProxyImpl, data: &[u8]) {
@@ -436,6 +489,82 @@ mod tests {
         push_server_data(&mut handler, &connect_reply[6..9]).await;
         assert_eq!(handler.state, SocksState::ReceiveResponse);
         push_server_data(&mut handler, &connect_reply[9..]).await;
+        assert!(handler.connection_established());
+    }
+
+    const GREETING_WITH_PASSWORD: &[u8] = &[5, 1, 2];
+    const CREDENTIALS: &[u8] = b"\x01\x04user\x08password";
+    const CONNECT: &[u8] = &[5, 1, 0, 1, 192, 0, 2, 1, 1, 187];
+    const ASSOCIATE: &[u8] = &[5, 3, 0, 1, 0, 0, 0, 0, 0, 0];
+    const SUCCESS: &[u8] = &[5, 0, 0, 1, 127, 0, 0, 1, 4, 57];
+
+    /// Nothing has to wait for an answer. These may come together, and what follows them already belongs to the destination.
+    #[tokio::test]
+    async fn a_pipelined_handshake_takes_one_round_trip() {
+        let password = || Some(UserKey::new("user", "password"));
+        for (credentials, command, output, answers) in [
+            (
+                password(),
+                Command::Connect,
+                [GREETING_WITH_PASSWORD, CREDENTIALS, CONNECT].concat(),
+                [&[5, 2], &[1, 0][..], SUCCESS].concat(),
+            ),
+            (None, Command::Connect, [&[5, 1, 0], CONNECT].concat(), [&[5, 0], SUCCESS].concat()),
+            (
+                None,
+                Command::UdpAssociate,
+                [&[5, 1, 0], ASSOCIATE].concat(),
+                [&[5, 0], SUCCESS].concat(),
+            ),
+        ] {
+            for step in [1, 3, answers.len() + 6] {
+                let mut handler = handler(credentials.clone(), command, true);
+                assert_eq!(take_output(&mut handler), output);
+                for part in [&answers[..], b"banner"].concat().chunks(step) {
+                    push_server_data(&mut handler, part).await;
+                    assert!(take_output(&mut handler).is_empty());
+                }
+                assert!(handler.connection_established());
+                handler.process_pending().await.unwrap();
+                assert_eq!(handler.client_outbuf, b"banner");
+                let address = (command == Command::UdpAssociate).then(|| "127.0.0.1:1081".parse().unwrap());
+                assert_eq!(handler.get_udp_associate(), address);
+            }
+        }
+    }
+
+    /// A server that does not accept what it gets says so, and nothing goes on then.
+    #[tokio::test]
+    async fn a_pipelined_handshake_can_fail() {
+        for (has_credentials, answer) in [
+            (true, &[5, 0][..]),
+            (true, &[5, 255]),
+            (true, &[5, 2, 1, 1]),
+            (false, &[5, 2]),
+            (false, &[5, 255]),
+            (false, &[5, 0, 5, 5, 0, 1, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let credentials = has_credentials.then(|| UserKey::new("user", "password"));
+            let mut handler = handler(credentials, Command::Connect, true);
+            let event = IncomingDataEvent {
+                direction: IncomingDirection::FromServer,
+                buffer: answer,
+            };
+            assert!(handler.push_data(event).await.is_err(), "{answer:?}");
+            assert!(!handler.connection_established());
+        }
+    }
+
+    /// Without the option, the server gets to choose, and then hears what belongs to its choice.
+    #[tokio::test]
+    async fn a_normal_handshake_waits_for_each_answer() {
+        let mut handler = socks5_handler();
+        assert_eq!(take_output(&mut handler), [5, 4, 0, 4, 100, 2]);
+        push_server_data(&mut handler, &[5, 2]).await;
+        assert_eq!(take_output(&mut handler), CREDENTIALS);
+        push_server_data(&mut handler, &[1, 0]).await;
+        assert_eq!(take_output(&mut handler), CONNECT);
+        push_server_data(&mut handler, SUCCESS).await;
         assert!(handler.connection_established());
     }
 }

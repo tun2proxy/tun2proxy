@@ -285,6 +285,10 @@ Options:
                                            Multiple IPs can be specified, e.g. --bypass 3.4.5.0/24 --bypass 5.6.7.8
       --tcp-timeout <seconds>              TCP timeout in seconds [default: 600]
       --tcp-mss <bytes>                    MSS advertised in the SYN-ACK to the kernel side [default: none]
+      --socks5-pipeline                    Send the greeting, the credentials and the request to a SOCKS5 proxy at once, instead of
+                                           waiting for its answer to each of them. That saves one round trip for each connection, or
+                                           two with credentials, which matters if the proxy is far away. Some proxies cannot deal
+                                           with it. The proxy must want the credentials if there are any in its URL
       --udp-timeout <seconds>              UDP timeout in seconds [default: 10]
   -v, --verbosity <level>                  Verbosity level [default: info] [possible values: off, error, warn, info, debug, trace]
       --daemonize                          Daemonize for unix family or run as Windows service
