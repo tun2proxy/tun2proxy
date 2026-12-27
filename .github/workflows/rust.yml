@@ -48,6 +48,10 @@ jobs:
           cargo clean
           cargo build --verbose
 
+      - name: Test
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: cargo test --verbose --lib --all-features
+
   build_n_test_android:
     strategy:
       fail-fast: false

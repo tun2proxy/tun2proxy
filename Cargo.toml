@@ -80,7 +80,8 @@ socks5-impl = { version = "0.10.3", default-features = false, features = [
     "serde",
 ] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", default-features = false, features = [
+# src/crew.rs relies on details of the scheduler that later versions may change. Its tests notice that.
+tokio = { version = "1.55", default-features = false, features = [
     "rt-multi-thread",
     "macros",
     "net",
@@ -103,7 +104,7 @@ bincode-next = { version = "3.2.1", optional = true }
 etherparse = { version = "0.21.2", default-features = false, features = [
     "std",
 ] }
-tokio = { version = "1.54.2", default-features = false, optional = true, features = [
+tokio = { version = "1.55", default-features = false, optional = true, features = [
     "process",
 ] }
 tokio-vsock = { version = "0.7.3", optional = true }
@@ -124,7 +125,7 @@ nix = { version = "0.32.0", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-tokio = { version = "1.54.2", default-features = false, features = [
+tokio = { version = "1.55", default-features = false, features = [
     "test-util",
 ] }
 

@@ -1,36 +1,33 @@
 //! The threads for the queues of the device.
 //!
-//! Each queue has one with a runtime of its own, which also runs the sessions of this queue. Most of them have little to
-//! do at a time: they pass on a small request or a few datagrams. A runtime with several threads wakes up another one for
-//! that whenever two of them have something to do at the same time, and that costs more than the work itself.
+//! Each queue has a runtime of its own, for its stack and its sessions. See [`crate::crew`] for how many threads that has.
 
-use tokio::{runtime::Builder, sync::mpsc};
+use crate::crew::{self, Crew};
+use std::sync::Arc;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-
-/// After so many tasks, a thread looks whether something has arrived from the network, even if there are more tasks. The
-/// default of 61 is for short ones. But a task here can have some 100 KB to pass on, and the answer to a small request would
-/// have to wait until 61 of them are done.
-const EVENT_INTERVAL: u32 = 16;
 
 /// Runs `serve` for each of `queues` in a thread of its own, and waits until all of them have ended. As soon as one has, or
 /// nobody waits any more, `shutdown_token` tells the others. Returns the first error.
 pub(crate) async fn run_each<Q, F, S>(queues: Vec<Q>, serve: F, shutdown_token: CancellationToken) -> crate::Result<()>
 where
     Q: Send + 'static,
-    F: Fn(Q) -> S + Clone + Send + 'static,
-    S: Future<Output = crate::Result<()>>,
+    F: Fn(Q, Arc<Crew>) -> S + Clone + Send + 'static,
+    S: Future<Output = crate::Result<()>> + Send + 'static,
 {
     let _guard = shutdown_token.clone().drop_guard();
+    let size = crew::size_for(queues.len());
     let (sender, mut results) = mpsc::unbounded_channel();
     let mut threads = Vec::new();
     let mut result = Ok(());
     for (index, queue) in queues.into_iter().enumerate() {
         let (serve, sender, token) = (serve.clone(), sender.clone(), shutdown_token.clone());
-        let thread = std::thread::Builder::new().name(format!("tun-queue-{index}")).spawn(move || {
+        let name = format!("tun-queue-{index}");
+        let thread = std::thread::Builder::new().name(name.clone()).spawn(move || {
             // The other queues do not get the packets of this one, whether it ends with a result or a panic.
             let _guard = token.drop_guard();
             // If the receiver is gone, nobody waits any more.
-            _ = sender.send(run(serve(queue)));
+            _ = sender.send(run(size, &name, |crew| serve(queue, crew)));
         });
         match thread {
             Ok(thread) => threads.push(thread),
@@ -54,10 +51,13 @@ where
     result
 }
 
-/// Runs a future in this thread. Afterwards, everything that it has started has ended as well.
-fn run(future: impl Future<Output = crate::Result<()>>) -> crate::Result<()> {
-    let runtime = Builder::new_current_thread().enable_all().event_interval(EVENT_INTERVAL).build()?;
-    runtime.block_on(future)
+/// Runs `serve` in so many threads with this name. Afterwards, everything that it has started has ended as well.
+fn run<S>(size: usize, name: &str, serve: impl FnOnce(Arc<Crew>) -> S) -> crate::Result<()>
+where
+    S: Future<Output = crate::Result<()>> + Send + 'static,
+{
+    let crew = Arc::new(Crew::new(size));
+    crew.run(name, serve(crew.clone()))?
 }
 
 #[cfg(test)]
@@ -100,7 +100,9 @@ mod tests {
     /// The queues with some way to end, each together with a task that would never end. `count` tells how many tasks there are.
     async fn run_all(ends: &[End], count: &Arc<AtomicUsize>, token: &CancellationToken) -> crate::Result<()> {
         let (count, shutdown_token) = (count.clone(), token.clone());
-        let serve = move |end| {
+        let size = crew::size_for(ends.len());
+        let serve = move |end, crew: Arc<Crew>| {
+            assert_eq!(crew.size(), size);
             let (count, shutdown_token) = (count.clone(), shutdown_token.clone());
             async move {
                 let task = Counted::new(&count);

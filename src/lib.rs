@@ -4,6 +4,7 @@ extern crate bincode_next as bincode;
 #[cfg(feature = "udpgw")]
 use crate::udpgw::UdpGwClient;
 use crate::{
+    crew::{Crew, Sessions},
     directions::{IncomingDataEvent, IncomingDirection, OutgoingDirection},
     http::HttpManager,
     no_proxy::NoProxyManager,
@@ -55,6 +56,7 @@ pub const FORCE_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 mod android;
 mod args;
 mod buffer;
+mod crew;
 #[cfg(target_os = "linux")]
 mod dhcp;
 mod directions;
@@ -382,14 +384,14 @@ where
 {
     let serve = |service: Arc<Service>, config, _| async move {
         let ip_stack = service.new_ip_stack(config, device)?;
-        service.serve(ip_stack).await
+        service.serve(ip_stack, None).await
     };
     run_service(mtu, false, args, shutdown_token, serve).await
 }
 
 /// The same as [`run`] for all queues of a device. As long as their number does not change, the kernel puts all packets
 /// of a connection into the same one. So each queue has a stack of its own, which only knows the connections in it, and
-/// a thread for this stack and its sessions.
+/// threads for this stack and its sessions.
 ///
 /// `vnet_hdr` tells whether each packet from and to the device has a virtual network header, which allows large packets.
 pub(crate) async fn run_with_queues(
@@ -400,18 +402,21 @@ pub(crate) async fn run_with_queues(
     shutdown_token: CancellationToken,
 ) -> crate::Result<usize> {
     let serve_all = |service: Arc<Service>, config: ipstack::IpStackConfig, stop_token| {
-        let serve = move |queue| {
+        let serve = move |queue, crew: Arc<Crew>| {
             let (service, config) = (service.clone(), config.clone());
             async move {
-                // From now on, the runtime of this thread tells when there are packets.
+                // From now on, the runtime of this queue tells when there are packets.
                 let device = tun::AsyncDevice::new(queue)?;
                 #[cfg(target_os = "linux")]
                 if service.args.tap {
                     let ip_stack = service.new_ip_stack(config, device)?;
-                    return service.serve(ip_stack).await;
+                    return service.serve(ip_stack, Some(crew)).await;
                 }
                 let (writer, reader) = device.split()?;
-                service.serve(ipstack::IpStack::with_writers(config, reader, vec![writer])).await
+                // All threads can write to the queue at the same time.
+                let writers = vec![writer; crew.size()];
+                let ip_stack = ipstack::IpStack::with_writers(config, reader, writers);
+                service.serve(ip_stack, Some(crew)).await
             }
         };
         threads::run_each(queues, serve, stop_token)
@@ -621,7 +626,8 @@ impl Service {
     }
 
     /// Handles all sessions of a stack, until it is time to shut down or something is wrong with the stack or its device.
-    async fn serve(&self, mut ip_stack: ipstack::IpStack) -> crate::Result<()> {
+    /// If this runs in a `crew`, it gets to know when the sessions have something to do.
+    async fn serve(&self, mut ip_stack: ipstack::IpStack, crew: Option<Arc<Crew>>) -> crate::Result<()> {
         let Self {
             args,
             mgr,
@@ -638,12 +644,12 @@ impl Service {
         let joins_datagrams = !args.no_offload;
         #[cfg(not(target_os = "linux"))]
         let joins_datagrams = true;
-        let mut session_tasks = tokio::task::JoinSet::new();
+        let mut sessions = Sessions::new(crew);
 
         let result: std::io::Result<()> = 'run: loop {
             let ip_stack_stream = tokio::select! {
                 _ = self.stop_token.cancelled() => break 'run Ok(()),
-                _ = session_tasks.join_next(), if !session_tasks.is_empty() => {
+                _ = sessions.tasks.join_next(), if !sessions.tasks.is_empty() => {
                     continue;
                 }
                 ip_stack_stream = ip_stack.accept() => {
@@ -680,7 +686,7 @@ impl Service {
                         }
                     };
                     let connector = connector.clone();
-                    session_tasks.spawn(async move {
+                    sessions.spawn(async move {
                         let _session_count = session_count;
                         if let Err(err) = handle_tcp_session(tcp, proxy_handler, connector, tcp_timeout).await {
                             log::error!("{info} error \"{err}\"");
@@ -712,7 +718,7 @@ impl Service {
                                 }
                             };
                             let connector = connector.clone();
-                            session_tasks.spawn(async move {
+                            sessions.spawn(async move {
                                 let _session_count = session_count;
                                 if let Err(err) =
                                     handle_dns_over_tcp_session(udp, proxy_handler, connector, ipv6_enabled, udp_timeout).await
@@ -733,7 +739,7 @@ impl Service {
                             let virtual_dns = virtual_dns.clone();
                             let forwards = self.virtual_dns_forwards.clone();
                             let mtu = self.mtu;
-                            session_tasks.spawn(async move {
+                            sessions.spawn(async move {
                                 let _session_count = session_count;
                                 if let Some(virtual_dns) = virtual_dns
                                     && let Err(err) =
@@ -768,7 +774,7 @@ impl Service {
                             }
                         };
                         let connector = connector.clone();
-                        session_tasks.spawn(async move {
+                        sessions.spawn(async move {
                             let _session_count = session_count;
                             let dst = info.dst; // real UDP destination address
                             let dst_addr = match domain_name {
@@ -786,7 +792,7 @@ impl Service {
                         Ok(proxy_handler) => {
                             let connector = connector.clone();
                             let ty = args.proxy.proxy_type;
-                            session_tasks.spawn(async move {
+                            sessions.spawn(async move {
                                 let _session_count = session_count;
                                 let session = handle_udp_associate_session(
                                     udp,
@@ -819,7 +825,7 @@ impl Service {
             }
         };
 
-        session_tasks.shutdown().await;
+        sessions.tasks.shutdown().await;
         Ok(result?)
     }
 }

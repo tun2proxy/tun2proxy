@@ -161,7 +161,7 @@ BYPASS_IP=123.45.67.89
 
 # Create a tunnel interface named tun0 which you can bind to,
 # so we don't need to run tun2proxy as root.
-# With more than two CPUs, add multi_queue at the end of the first command, so that tun2proxy can use them.
+# With more than two CPUs, add multi_queue at the end of the first command, so that several of them can read its packets.
 sudo ip tuntap add name tun0 mode tun user "$USER"
 sudo ip link set tun0 up
 
@@ -313,10 +313,11 @@ Options:
                                            datagrams are exchanged as well, which makes transfers several times as fast. That needs
                                            a kernel which supports it, and a --tun-fd has to be opened with IFF_VNET_HDR. With such
                                            a --tun-fd, this option only stops the large packets that come from the tunnel
-      --queues <number>                    How many queues the tun interface has. Each has a task of its own, so more of them can use
-                                           more CPUs [default: half of the CPUs, at most 4]. An interface that exists already has
-                                           only one, unless it was made for several, for example with `ip tuntap add name tun0 mode
-                                           tun multi_queue user NAME`. A --tun-fd is always one
+      --queues <number>                    How many queues the tun interface has. The packets of each are read one after the other, so
+                                           with more of them, several CPUs can do that at the same time [default: half of the CPUs, at
+                                           most 4]. An interface that exists already has only one, unless it was made for several, for
+                                           example with `ip tuntap add name tun0 mode tun multi_queue user NAME`. A --tun-fd is always
+                                           one
       --udp-timeout <seconds>              UDP timeout in seconds [default: 10]
   -v, --verbosity <level>                  Verbosity level [default: info] [possible values: off, error, warn, info, debug, trace]
       --daemonize                          Daemonize for unix family or run as Windows service

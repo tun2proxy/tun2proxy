@@ -169,8 +169,8 @@ pub(crate) fn tap_gateway(args: &Args, mtu: u16) -> std::io::Result<crate::tap::
     Ok(crate::tap::Gateway::new(gateway, netmask, dhcp))
 }
 
-/// About half of the work is to exchange packets with the kernel, which each queue does in a task of its own. The other
-/// half is that of the sessions. With more than 4 queues, nobody has measured it.
+/// Even with one queue, the sessions can use all CPUs, see [`crate::crew`]. But only one thread at a time reads its packets, and
+/// that is the limit for uploads. With more than 4 queues, nobody has measured it.
 #[cfg(target_os = "linux")]
 fn default_queues() -> usize {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);

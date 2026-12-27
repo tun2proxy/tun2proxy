@@ -196,10 +196,11 @@ pub struct Args {
     #[serde(default)]
     pub no_offload: bool,
 
-    /// How many queues the tun interface has. Each has a task of its own, so more of them
-    /// can use more CPUs [default: half of the CPUs, at most 4]. An interface that exists
-    /// already has only one, unless it was made for several, for example with
-    /// `ip tuntap add name tun0 mode tun multi_queue user NAME`. A --tun-fd is always one.
+    /// How many queues the tun interface has. The packets of each are read one after the
+    /// other, so with more of them, several CPUs can do that at the same time [default: half
+    /// of the CPUs, at most 4]. An interface that exists already has only one, unless it was
+    /// made for several, for example with `ip tuntap add name tun0 mode tun multi_queue user
+    /// NAME`. A --tun-fd is always one.
     #[cfg(target_os = "linux")]
     #[arg(long, value_name = "number")]
     #[serde(skip_serializing_if = "Option::is_none")]
