@@ -24,7 +24,6 @@ use std::{
     io::ErrorKind,
     net::{IpAddr, SocketAddr},
     sync::Arc,
-    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -72,6 +71,7 @@ pub mod socket_transfer;
 mod socks;
 #[cfg(target_os = "linux")]
 mod tap;
+mod threads;
 mod traffic_status;
 mod udp_relay;
 mod udp_socket;
@@ -122,10 +122,20 @@ struct SocketQueue {
 struct SessionCountGuard(Arc<std::sync::atomic::AtomicUsize>);
 
 impl SessionCountGuard {
-    fn new(count: Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        let current = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);
-        log::trace!("Session count {current}");
-        Self(count)
+    /// Counts one more session, unless there are `max` already. The threads for several queues do that at the same time.
+    fn new(count: Arc<std::sync::atomic::AtomicUsize>, max: usize) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut current = count.load(Relaxed);
+        while current < max {
+            match count.compare_exchange_weak(current, current + 1, Relaxed, Relaxed) {
+                Ok(_) => {
+                    log::trace!("Session count {}", current + 1);
+                    return Some(Self(count));
+                }
+                Err(actual) => current = actual,
+            }
+        }
+        None
     }
 }
 
@@ -365,134 +375,91 @@ async fn create_udp_socket(connector: &ProxyConnector, peer: SocketAddr) -> std:
 /// * `args` - The arguments to use
 /// * `shutdown_token` - The token to exit the server
 /// # Returns
-/// * The number of sessions while exiting, or `max_sessions` if one more was too many and that is fatal
+/// * The number of sessions while exiting
 pub async fn run<D>(device: D, mtu: u16, args: Args, shutdown_token: CancellationToken) -> crate::Result<usize>
 where
     D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    run_with_queues(vec![device], mtu, false, args, shutdown_token).await
-}
-
-/// Creates the stack for a device or one of its queues. That of a TAP device has Ethernet frames, which the stack does not know.
-fn new_ip_stack<D>(config: ipstack::IpStackConfig, device: D, _mtu: u16, _args: &Args) -> crate::Result<ipstack::IpStack>
-where
-    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    #[cfg(target_os = "linux")]
-    if _args.tap {
-        let device = tap::TapDevice::new(device, _mtu, general_api::tap_gateway(_args, _mtu)?);
-        return Ok(ipstack::IpStack::new(config, device));
-    }
-    Ok(ipstack::IpStack::new(config, device))
-}
-
-/// Waits for the next stream from any of the stacks.
-async fn accept(ip_stacks: &mut [ipstack::IpStack]) -> ipstack::Result<IpStackStream> {
-    let mut streams: Vec<_> = ip_stacks.iter_mut().map(|ip_stack| Box::pin(ip_stack.accept())).collect();
-    std::future::poll_fn(|cx| {
-        let mut results = streams.iter_mut().map(|stream| stream.as_mut().poll(cx));
-        results.find(Poll::is_ready).unwrap_or(Poll::Pending)
-    })
-    .await
+    let serve = |service: Arc<Service>, config, _| async move {
+        let ip_stack = service.new_ip_stack(config, device)?;
+        service.serve(ip_stack).await
+    };
+    run_service(mtu, false, args, shutdown_token, serve).await
 }
 
 /// The same as [`run`] for all queues of a device. As long as their number does not change, the kernel puts all packets
-/// of a connection into the same one. So each queue has a stack of its own, which only knows the connections in it.
+/// of a connection into the same one. So each queue has a stack of its own, which only knows the connections in it, and
+/// a thread for this stack and its sessions.
 ///
 /// `vnet_hdr` tells whether each packet from and to the device has a virtual network header, which allows large packets.
-pub(crate) async fn run_with_queues<D>(
-    queues: Vec<D>,
+pub(crate) async fn run_with_queues(
+    queues: Vec<tun::Device>,
     mtu: u16,
     vnet_hdr: bool,
     args: Args,
     shutdown_token: CancellationToken,
-) -> crate::Result<usize>
+) -> crate::Result<usize> {
+    let serve_all = |service: Arc<Service>, config: ipstack::IpStackConfig, stop_token| {
+        let serve = move |queue| {
+            let (service, config) = (service.clone(), config.clone());
+            async move {
+                // From now on, the runtime of this thread tells when there are packets.
+                let device = tun::AsyncDevice::new(queue)?;
+                #[cfg(target_os = "linux")]
+                if service.args.tap {
+                    let ip_stack = service.new_ip_stack(config, device)?;
+                    return service.serve(ip_stack).await;
+                }
+                let (writer, reader) = device.split()?;
+                service.serve(ipstack::IpStack::with_writers(config, reader, vec![writer])).await
+            }
+        };
+        threads::run_each(queues, serve, stop_token)
+    };
+    run_service(mtu, vnet_hdr, args, shutdown_token, serve_all).await
+}
+
+/// Prepares what all sessions need, lets `serve` do the work, and cleans up. Returns the number of sessions that are left, or
+/// how many there were if one more was too many and that is fatal.
+///
+/// `serve` gets a token that says when it is time to stop. It can also use that itself, to stop a part of its work when another
+/// one has ended.
+async fn run_service<F, S>(mtu: u16, vnet_hdr: bool, args: Args, shutdown_token: CancellationToken, serve: F) -> crate::Result<usize>
 where
-    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce(Arc<Service>, ipstack::IpStackConfig, CancellationToken) -> S,
+    S: Future<Output = crate::Result<()>>,
 {
     log::info!("{} {} starting...", env!("CARGO_PKG_NAME"), version_info!());
 
-    let server_addr = if proxy_over_vsock(&args) {
-        Some(SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)))
-    } else if let Some(addr) = args.proxy.addr.as_ref() {
-        let addr = addr.resolve_using_tokio().await?.next();
-        if let Some(addr) = addr {
-            log::info!("Proxy {} server: {addr}", args.proxy.proxy_type);
+    let ipstack_config = ipstack_config(mtu, vnet_hdr, &args)?;
+    let stop_token = shutdown_token.child_token();
+    let service = Arc::new(Service::new(mtu, args, stop_token.clone()).await?);
+    let mut reporter = tokio::task::JoinSet::new();
+    reporter.spawn(report_traffic());
+
+    let mut serve = std::pin::pin!(serve(service.clone(), ipstack_config, stop_token));
+    let result = tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => {
+            log::info!("Shutdown received");
+            serve.await
         }
-        addr
-    } else {
-        None
+        result = &mut serve => result,
     };
 
-    #[cfg(all(target_os = "linux", feature = "vsock"))]
-    if let Some(vsock) = args.proxy_vsock {
-        if args.proxy.proxy_type == ProxyType::None {
-            return Err("a proxy reached over vsock needs a proxy protocol, not none".into());
-        }
-        #[cfg(feature = "udpgw")]
-        if args.udpgw_server.is_some() {
-            return Err("a proxy reached over vsock cannot be used with a UDP gateway".into());
-        }
-        #[cfg(feature = "unshare")]
-        if args.unshare || args.socket_transfer_fd.is_some() {
-            return Err("a proxy reached over vsock cannot be used with --unshare".into());
-        }
-        if args.dns == ArgDns::Direct {
-            log::warn!("DNS over UDP does not reach a proxy over vsock, use --dns virtual or --dns over-tcp");
-        }
-        log::info!(
-            "Proxy {} server reached over vsock at {}:{}",
-            args.proxy.proxy_type,
-            vsock.cid,
-            vsock.port
-        );
+    shutdown_token.cancel();
+    // From now on, the callback for the traffic is not called any more.
+    reporter.shutdown().await;
+
+    result?;
+    if service.is_full.load(std::sync::atomic::Ordering::Relaxed) {
+        // None of them is left by now, but whoever has started this has to know why it ends.
+        return Ok(service.args.max_sessions);
     }
+    Ok(service.session_count.load(std::sync::atomic::Ordering::Relaxed))
+}
 
-    let key = args.proxy.credentials.clone();
-    let dns_addr = args.dns_addr;
-    let ipv6_enabled = args.ipv6_enabled;
-    #[cfg(target_os = "linux")]
-    let joins_datagrams = !args.no_offload;
-    #[cfg(not(target_os = "linux"))]
-    let joins_datagrams = true;
-    let virtual_dns_forwards = Arc::new(tokio::sync::Semaphore::new(VIRTUAL_DNS_MAX_FORWARDS));
-    let virtual_dns = if args.dns == ArgDns::Virtual {
-        Some(Arc::new(Mutex::new(VirtualDns::new(args.virtual_dns_pool))))
-    } else {
-        None
-    };
-
-    #[cfg(all(target_os = "linux", feature = "unshare"))]
-    let socket_queue = match args.socket_transfer_fd {
-        None => None,
-        Some(fd) => {
-            use crate::socket_transfer::{reconstruct_socket, reconstruct_transfer_socket};
-
-            let fd = reconstruct_socket(fd)?;
-            let socket = reconstruct_transfer_socket(fd)?;
-            let socket = Arc::new(Mutex::new(socket));
-            Some(Arc::new(create_socket_queue(socket, ipv6_enabled)))
-        }
-    };
-
-    #[cfg(not(all(target_os = "linux", feature = "unshare")))]
-    let socket_queue = None;
-
-    let connector = ProxyConnector {
-        socket_queue,
-        #[cfg(all(target_os = "linux", feature = "vsock"))]
-        vsock: args.proxy_vsock.map(|vsock| tokio_vsock::VsockAddr::new(vsock.cid, vsock.port)),
-    };
-
-    use socks5_impl::protocol::Version::{V4, V5};
-    let mgr: Arc<dyn ProxyHandlerManager> = match args.proxy.proxy_type {
-        ProxyType::Socks5 => Arc::new(SocksProxyManager::new(server_addr.unwrap(), V5, key).pipelined(args.socks5_pipeline)),
-        ProxyType::Socks4 => Arc::new(SocksProxyManager::new(server_addr.unwrap(), V4, key)),
-        ProxyType::Http => Arc::new(HttpManager::new(server_addr.unwrap(), key)),
-        ProxyType::None => Arc::new(NoProxyManager::new()),
-        ProxyType::Mixed => unreachable!("Mixed proxy type should not be used here"),
-    };
-
+fn ipstack_config(mtu: u16, vnet_hdr: bool, args: &Args) -> crate::Result<ipstack::IpStackConfig> {
     let mut ipstack_config = ipstack::IpStackConfig::default();
     ipstack_config.mtu(mtu)?;
     ipstack_config.vnet_hdr(vnet_hdr);
@@ -508,166 +475,204 @@ where
     }
     ipstack_config.with_tcp_config(tcp_cfg);
     ipstack_config.udp_timeout(std::time::Duration::from_secs(args.udp_timeout));
+    Ok(ipstack_config)
+}
 
-    let mut ip_stacks = queues
-        .into_iter()
-        .map(|queue| new_ip_stack(ipstack_config.clone(), queue, mtu, &args))
-        .collect::<crate::Result<Vec<_>>>()?;
-
+/// What all sessions share, whatever queue of the device they use.
+struct Service {
+    args: Args,
+    mtu: u16,
+    mgr: Arc<dyn ProxyHandlerManager>,
+    virtual_dns: Option<Arc<Mutex<VirtualDns>>>,
+    virtual_dns_forwards: Arc<tokio::sync::Semaphore>,
+    connector: ProxyConnector,
     #[cfg(feature = "udpgw")]
-    let udpgw_client = args.udpgw_server.map(|addr| {
-        log::info!("UDP Gateway enabled, server: {addr}");
-        let client = Arc::new(UdpGwClient::new(
-            mtu,
-            args.udpgw_connections.unwrap_or(UDPGW_MAX_CONNECTIONS),
-            args.udpgw_keepalive.map(Duration::from_secs).unwrap_or(UDPGW_KEEPALIVE_TIME),
-            args.udp_timeout,
-            addr,
-        ));
-        let client_keepalive = client.clone();
-        let shutdown_clone = shutdown_token.clone();
-        tokio::spawn(async move {
-            if let Err(err) = client_keepalive.heartbeat_task(shutdown_clone).await {
-                log::error!("UDP Gateway heartbeat task error: {err}");
-            }
-        });
-        client
-    });
+    udpgw_client: Option<Arc<UdpGwClient>>,
+    session_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether everything ends because there was no room for another session.
+    is_full: std::sync::atomic::AtomicBool,
+    stop_token: CancellationToken,
+}
 
-    let task_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut session_tasks = tokio::task::JoinSet::new();
-    let tcp_timeout = Duration::from_secs(args.tcp_timeout);
-    let udp_timeout = Duration::from_secs(args.udp_timeout);
-    let mut is_full = false;
-    let mut reporter = tokio::task::JoinSet::new();
-    reporter.spawn(report_traffic());
-    use std::sync::atomic::Ordering::Relaxed;
+impl Service {
+    /// The tasks that this starts belong to the runtime of the caller.
+    async fn new(mtu: u16, args: Args, stop_token: CancellationToken) -> crate::Result<Self> {
+        let server_addr = if proxy_over_vsock(&args) {
+            Some(SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)))
+        } else if let Some(addr) = args.proxy.addr.as_ref() {
+            let addr = addr.resolve_using_tokio().await?.next();
+            if let Some(addr) = addr {
+                log::info!("Proxy {} server: {addr}", args.proxy.proxy_type);
+            }
+            addr
+        } else {
+            None
+        };
 
-    let result: std::io::Result<()> = 'run: loop {
-        let task_count = task_count.clone();
-        let virtual_dns = virtual_dns.clone();
-        let ip_stack_stream = tokio::select! {
-            _ = shutdown_token.cancelled() => {
-                log::info!("Shutdown received");
-                break 'run Ok(());
+        #[cfg(all(target_os = "linux", feature = "vsock"))]
+        if let Some(vsock) = args.proxy_vsock {
+            if args.proxy.proxy_type == ProxyType::None {
+                return Err("a proxy reached over vsock needs a proxy protocol, not none".into());
             }
-            _ = session_tasks.join_next(), if !session_tasks.is_empty() => {
-                continue;
+            #[cfg(feature = "udpgw")]
+            if args.udpgw_server.is_some() {
+                return Err("a proxy reached over vsock cannot be used with a UDP gateway".into());
             }
-            ip_stack_stream = accept(&mut ip_stacks) => {
-                match ip_stack_stream {
-                    Ok(stream) => stream,
-                    Err(err) => break 'run Err(err.into()),
-                }
+            #[cfg(feature = "unshare")]
+            if args.unshare || args.socket_transfer_fd.is_some() {
+                return Err("a proxy reached over vsock cannot be used with --unshare".into());
+            }
+            if args.dns == ArgDns::Direct {
+                log::warn!("DNS over UDP does not reach a proxy over vsock, use --dns virtual or --dns over-tcp");
+            }
+            log::info!(
+                "Proxy {} server reached over vsock at {}:{}",
+                args.proxy.proxy_type,
+                vsock.cid,
+                vsock.port
+            );
+        }
+
+        let key = args.proxy.credentials.clone();
+        let virtual_dns = if args.dns == ArgDns::Virtual {
+            Some(Arc::new(Mutex::new(VirtualDns::new(args.virtual_dns_pool))))
+        } else {
+            None
+        };
+
+        #[cfg(all(target_os = "linux", feature = "unshare"))]
+        let socket_queue = match args.socket_transfer_fd {
+            None => None,
+            Some(fd) => {
+                use crate::socket_transfer::{reconstruct_socket, reconstruct_transfer_socket};
+
+                let fd = reconstruct_socket(fd)?;
+                let socket = reconstruct_transfer_socket(fd)?;
+                let socket = Arc::new(Mutex::new(socket));
+                Some(Arc::new(create_socket_queue(socket, args.ipv6_enabled)))
             }
         };
+
+        #[cfg(not(all(target_os = "linux", feature = "unshare")))]
+        let socket_queue = None;
+
+        let connector = ProxyConnector {
+            socket_queue,
+            #[cfg(all(target_os = "linux", feature = "vsock"))]
+            vsock: args.proxy_vsock.map(|vsock| tokio_vsock::VsockAddr::new(vsock.cid, vsock.port)),
+        };
+
+        use socks5_impl::protocol::Version::{V4, V5};
+        let mgr: Arc<dyn ProxyHandlerManager> = match args.proxy.proxy_type {
+            ProxyType::Socks5 => Arc::new(SocksProxyManager::new(server_addr.unwrap(), V5, key).pipelined(args.socks5_pipeline)),
+            ProxyType::Socks4 => Arc::new(SocksProxyManager::new(server_addr.unwrap(), V4, key)),
+            ProxyType::Http => Arc::new(HttpManager::new(server_addr.unwrap(), key)),
+            ProxyType::None => Arc::new(NoProxyManager::new()),
+            ProxyType::Mixed => unreachable!("Mixed proxy type should not be used here"),
+        };
+
+        #[cfg(feature = "udpgw")]
+        let udpgw_client = args.udpgw_server.map(|addr| {
+            log::info!("UDP Gateway enabled, server: {addr}");
+            let client = Arc::new(UdpGwClient::new(
+                mtu,
+                args.udpgw_connections.unwrap_or(UDPGW_MAX_CONNECTIONS),
+                args.udpgw_keepalive.map(Duration::from_secs).unwrap_or(UDPGW_KEEPALIVE_TIME),
+                args.udp_timeout,
+                addr,
+            ));
+            let client_keepalive = client.clone();
+            let stop_token = stop_token.clone();
+            tokio::spawn(async move {
+                if let Err(err) = client_keepalive.heartbeat_task(stop_token).await {
+                    log::error!("UDP Gateway heartbeat task error: {err}");
+                }
+            });
+            client
+        });
+
+        Ok(Self {
+            mtu,
+            mgr,
+            virtual_dns,
+            virtual_dns_forwards: Arc::new(tokio::sync::Semaphore::new(VIRTUAL_DNS_MAX_FORWARDS)),
+            connector,
+            #[cfg(feature = "udpgw")]
+            udpgw_client,
+            session_count: Default::default(),
+            is_full: Default::default(),
+            stop_token,
+            args,
+        })
+    }
+
+    /// Creates the stack for a device that is not divided into queues. That of a TAP device has Ethernet frames, which the stack does
+    /// not know.
+    fn new_ip_stack<D>(&self, config: ipstack::IpStackConfig, device: D) -> crate::Result<ipstack::IpStack>
+    where
+        D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        #[cfg(target_os = "linux")]
+        if self.args.tap {
+            let gateway = general_api::tap_gateway(&self.args, self.mtu)?;
+            return Ok(ipstack::IpStack::new(config, tap::TapDevice::new(device, self.mtu, gateway)));
+        }
+        Ok(ipstack::IpStack::new(config, device))
+    }
+
+    /// Handles all sessions of a stack, until it is time to shut down or something is wrong with the stack or its device.
+    async fn serve(&self, mut ip_stack: ipstack::IpStack) -> crate::Result<()> {
+        let Self {
+            args,
+            mgr,
+            virtual_dns,
+            connector,
+            session_count: task_count,
+            ..
+        } = self;
         let max_sessions = args.max_sessions;
-        match ip_stack_stream {
-            IpStackStream::Tcp(tcp) => {
-                if task_count.load(Relaxed) >= max_sessions {
-                    if args.exit_on_fatal_error {
-                        log::info!("Too many sessions that over {max_sessions}, exiting...");
-                        is_full = true;
-                        break 'run Ok(());
-                    }
-                    log::warn!("Too many sessions that over {max_sessions}, dropping new session");
+        let ipv6_enabled = args.ipv6_enabled;
+        let tcp_timeout = Duration::from_secs(args.tcp_timeout);
+        let udp_timeout = Duration::from_secs(args.udp_timeout);
+        #[cfg(target_os = "linux")]
+        let joins_datagrams = !args.no_offload;
+        #[cfg(not(target_os = "linux"))]
+        let joins_datagrams = true;
+        let mut session_tasks = tokio::task::JoinSet::new();
+
+        let result: std::io::Result<()> = 'run: loop {
+            let ip_stack_stream = tokio::select! {
+                _ = self.stop_token.cancelled() => break 'run Ok(()),
+                _ = session_tasks.join_next(), if !session_tasks.is_empty() => {
                     continue;
                 }
-                let session_count = SessionCountGuard::new(task_count.clone());
-                let info = SessionInfo::new(tcp.local_addr(), tcp.peer_addr(), IpProtocol::Tcp);
-                let domain_name = if let Some(virtual_dns) = &virtual_dns {
-                    let mut virtual_dns = virtual_dns.lock().await;
-                    virtual_dns.touch_ip(&tcp.peer_addr().ip());
-                    virtual_dns.resolve_ip(&tcp.peer_addr().ip()).cloned()
-                } else {
-                    None
-                };
-                let proxy_handler = match mgr.new_proxy_handler(info, domain_name, false).await {
-                    Ok(proxy_handler) => proxy_handler,
-                    Err(err) => {
-                        log::error!("{info} error \"{err}\"");
-                        continue;
+                ip_stack_stream = ip_stack.accept() => {
+                    match ip_stack_stream {
+                        Ok(stream) => stream,
+                        Err(err) => break 'run Err(err.into()),
                     }
-                };
-                let connector = connector.clone();
-                session_tasks.spawn(async move {
-                    let _session_count = session_count;
-                    if let Err(err) = handle_tcp_session(tcp, proxy_handler, connector, tcp_timeout).await {
-                        log::error!("{info} error \"{err}\"");
-                    }
-                });
-            }
-            IpStackStream::Udp(udp) => {
-                if task_count.load(Relaxed) >= max_sessions {
-                    if args.exit_on_fatal_error {
-                        log::info!("Too many sessions that over {max_sessions}, exiting...");
-                        is_full = true;
-                        break 'run Ok(());
-                    }
-                    log::warn!("Too many sessions that over {max_sessions}, dropping new session");
-                    continue;
                 }
-                let session_count = SessionCountGuard::new(task_count.clone());
-                let mut info = SessionInfo::new(udp.local_addr(), udp.peer_addr(), IpProtocol::Udp);
-                if info.dst.port() == DNS_PORT {
-                    if is_private_ip(info.dst.ip()) {
-                        info.dst.set_ip(dns_addr); // !!! Here we change the destination address to remote DNS server!!!
-                    }
-                    if args.dns == ArgDns::OverTcp {
-                        info.protocol = IpProtocol::Tcp;
-                        let proxy_handler = match mgr.new_proxy_handler(info, None, false).await {
-                            Ok(proxy_handler) => proxy_handler,
-                            Err(err) => {
-                                log::error!("{info} error \"{err}\"");
-                                continue;
-                            }
-                        };
-                        let connector = connector.clone();
-                        session_tasks.spawn(async move {
-                            let _session_count = session_count;
-                            if let Err(err) = handle_dns_over_tcp_session(udp, proxy_handler, connector, ipv6_enabled, udp_timeout).await {
-                                log::error!("{info} error \"{err}\"");
-                            }
-                        });
-                        continue;
-                    }
-                    if args.dns == ArgDns::Virtual {
-                        let mut upstream_info = info;
-                        if args.virtual_dns_pool.contains(&upstream_info.dst.ip()) {
-                            upstream_info.dst.set_ip(dns_addr);
+            };
+            match ip_stack_stream {
+                IpStackStream::Tcp(tcp) => {
+                    let Some(session_count) = SessionCountGuard::new(task_count.clone(), max_sessions) else {
+                        if args.exit_on_fatal_error {
+                            log::info!("Too many sessions that over {max_sessions}, exiting...");
+                            self.is_full.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break 'run Ok(());
                         }
-                        upstream_info.protocol = IpProtocol::Tcp;
-                        let mgr = mgr.clone();
-                        let connector = connector.clone();
-                        let forwards = virtual_dns_forwards.clone();
-                        session_tasks.spawn(async move {
-                            let _session_count = session_count;
-                            if let Some(virtual_dns) = virtual_dns
-                                && let Err(err) =
-                                    handle_virtual_dns_session(udp, virtual_dns, mgr, upstream_info, connector, forwards, mtu).await
-                            {
-                                log::error!("{info} error \"{err}\"");
-                            }
-                        });
+                        log::warn!("Too many sessions that over {max_sessions}, dropping new session");
                         continue;
-                    }
-                    assert_eq!(args.dns, ArgDns::Direct);
-                }
-                let domain_name = if let Some(virtual_dns) = &virtual_dns {
-                    let mut virtual_dns = virtual_dns.lock().await;
-                    virtual_dns.touch_ip(&udp.peer_addr().ip());
-                    virtual_dns.resolve_ip(&udp.peer_addr().ip()).cloned()
-                } else {
-                    None
-                };
-                #[cfg(feature = "udpgw")]
-                if let Some(udpgw) = udpgw_client.clone() {
-                    let tcp_src = match udp.peer_addr() {
-                        SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-                        SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
                     };
-                    let tcpinfo = SessionInfo::new(tcp_src, udpgw.get_udpgw_server_addr(), IpProtocol::Tcp);
-                    let proxy_handler = match mgr.new_proxy_handler(tcpinfo, None, false).await {
+                    let info = SessionInfo::new(tcp.local_addr(), tcp.peer_addr(), IpProtocol::Tcp);
+                    let domain_name = if let Some(virtual_dns) = virtual_dns {
+                        let mut virtual_dns = virtual_dns.lock().await;
+                        virtual_dns.touch_ip(&tcp.peer_addr().ip());
+                        virtual_dns.resolve_ip(&tcp.peer_addr().ip()).cloned()
+                    } else {
+                        None
+                    };
+                    let proxy_handler = match mgr.new_proxy_handler(info, domain_name, false).await {
                         Ok(proxy_handler) => proxy_handler,
                         Err(err) => {
                             log::error!("{info} error \"{err}\"");
@@ -677,59 +682,146 @@ where
                     let connector = connector.clone();
                     session_tasks.spawn(async move {
                         let _session_count = session_count;
-                        let dst = info.dst; // real UDP destination address
-                        let dst_addr = match domain_name {
-                            Some(ref d) => socks5_impl::Address::from((d.clone(), dst.port())),
-                            None => dst.into(),
-                        };
-                        if let Err(e) = handle_udp_gateway_session(udp, udpgw, &dst_addr, proxy_handler, connector, ipv6_enabled).await {
-                            log::info!("Ending {info} with \"{e}\"");
+                        if let Err(err) = handle_tcp_session(tcp, proxy_handler, connector, tcp_timeout).await {
+                            log::error!("{info} error \"{err}\"");
                         }
                     });
-                    continue;
                 }
-                match mgr.new_proxy_handler(info, domain_name, true).await {
-                    Ok(proxy_handler) => {
+                IpStackStream::Udp(udp) => {
+                    let Some(session_count) = SessionCountGuard::new(task_count.clone(), max_sessions) else {
+                        if args.exit_on_fatal_error {
+                            log::info!("Too many sessions that over {max_sessions}, exiting...");
+                            self.is_full.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break 'run Ok(());
+                        }
+                        log::warn!("Too many sessions that over {max_sessions}, dropping new session");
+                        continue;
+                    };
+                    let mut info = SessionInfo::new(udp.local_addr(), udp.peer_addr(), IpProtocol::Udp);
+                    if info.dst.port() == DNS_PORT {
+                        if is_private_ip(info.dst.ip()) {
+                            info.dst.set_ip(args.dns_addr); // !!! Here we change the destination address to remote DNS server!!!
+                        }
+                        if args.dns == ArgDns::OverTcp {
+                            info.protocol = IpProtocol::Tcp;
+                            let proxy_handler = match mgr.new_proxy_handler(info, None, false).await {
+                                Ok(proxy_handler) => proxy_handler,
+                                Err(err) => {
+                                    log::error!("{info} error \"{err}\"");
+                                    continue;
+                                }
+                            };
+                            let connector = connector.clone();
+                            session_tasks.spawn(async move {
+                                let _session_count = session_count;
+                                if let Err(err) =
+                                    handle_dns_over_tcp_session(udp, proxy_handler, connector, ipv6_enabled, udp_timeout).await
+                                {
+                                    log::error!("{info} error \"{err}\"");
+                                }
+                            });
+                            continue;
+                        }
+                        if args.dns == ArgDns::Virtual {
+                            let mut upstream_info = info;
+                            if args.virtual_dns_pool.contains(&upstream_info.dst.ip()) {
+                                upstream_info.dst.set_ip(args.dns_addr);
+                            }
+                            upstream_info.protocol = IpProtocol::Tcp;
+                            let mgr = mgr.clone();
+                            let connector = connector.clone();
+                            let virtual_dns = virtual_dns.clone();
+                            let forwards = self.virtual_dns_forwards.clone();
+                            let mtu = self.mtu;
+                            session_tasks.spawn(async move {
+                                let _session_count = session_count;
+                                if let Some(virtual_dns) = virtual_dns
+                                    && let Err(err) =
+                                        handle_virtual_dns_session(udp, virtual_dns, mgr, upstream_info, connector, forwards, mtu).await
+                                {
+                                    log::error!("{info} error \"{err}\"");
+                                }
+                            });
+                            continue;
+                        }
+                        assert_eq!(args.dns, ArgDns::Direct);
+                    }
+                    let domain_name = if let Some(virtual_dns) = virtual_dns {
+                        let mut virtual_dns = virtual_dns.lock().await;
+                        virtual_dns.touch_ip(&udp.peer_addr().ip());
+                        virtual_dns.resolve_ip(&udp.peer_addr().ip()).cloned()
+                    } else {
+                        None
+                    };
+                    #[cfg(feature = "udpgw")]
+                    if let Some(udpgw) = self.udpgw_client.clone() {
+                        let tcp_src = match udp.peer_addr() {
+                            SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+                            SocketAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+                        };
+                        let tcpinfo = SessionInfo::new(tcp_src, udpgw.get_udpgw_server_addr(), IpProtocol::Tcp);
+                        let proxy_handler = match mgr.new_proxy_handler(tcpinfo, None, false).await {
+                            Ok(proxy_handler) => proxy_handler,
+                            Err(err) => {
+                                log::error!("{info} error \"{err}\"");
+                                continue;
+                            }
+                        };
                         let connector = connector.clone();
                         session_tasks.spawn(async move {
                             let _session_count = session_count;
-                            let ty = args.proxy.proxy_type;
-                            let session =
-                                handle_udp_associate_session(udp, ty, proxy_handler, connector, ipv6_enabled, joins_datagrams, udp_timeout);
-                            if let Err(err) = session.await {
-                                log::info!("Ending {info} with \"{err}\"");
+                            let dst = info.dst; // real UDP destination address
+                            let dst_addr = match domain_name {
+                                Some(ref d) => socks5_impl::Address::from((d.clone(), dst.port())),
+                                None => dst.into(),
+                            };
+                            if let Err(e) = handle_udp_gateway_session(udp, udpgw, &dst_addr, proxy_handler, connector, ipv6_enabled).await
+                            {
+                                log::info!("Ending {info} with \"{e}\"");
                             }
                         });
+                        continue;
                     }
-                    Err(e) => {
-                        log::error!("Failed to create UDP connection: {e}");
+                    match mgr.new_proxy_handler(info, domain_name, true).await {
+                        Ok(proxy_handler) => {
+                            let connector = connector.clone();
+                            let ty = args.proxy.proxy_type;
+                            session_tasks.spawn(async move {
+                                let _session_count = session_count;
+                                let session = handle_udp_associate_session(
+                                    udp,
+                                    ty,
+                                    proxy_handler,
+                                    connector,
+                                    ipv6_enabled,
+                                    joins_datagrams,
+                                    udp_timeout,
+                                );
+                                if let Err(err) = session.await {
+                                    log::info!("Ending {info} with \"{err}\"");
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            log::error!("Failed to create UDP connection: {e}");
+                        }
                     }
                 }
+                IpStackStream::UnknownTransport(u) => {
+                    let len = u.payload().len();
+                    log::info!("#0 unhandled transport - Ip Protocol {:?}, length {}", u.ip_protocol(), len);
+                    continue;
+                }
+                IpStackStream::UnknownNetwork(pkt) => {
+                    log::info!("#0 unknown transport - {} bytes", pkt.len());
+                    continue;
+                }
             }
-            IpStackStream::UnknownTransport(u) => {
-                let len = u.payload().len();
-                log::info!("#0 unhandled transport - Ip Protocol {:?}, length {}", u.ip_protocol(), len);
-                continue;
-            }
-            IpStackStream::UnknownNetwork(pkt) => {
-                log::info!("#0 unknown transport - {} bytes", pkt.len());
-                continue;
-            }
-        }
-    };
+        };
 
-    shutdown_token.cancel();
-    session_tasks.abort_all();
-    while session_tasks.join_next().await.is_some() {}
-    // From now on, the callback for the traffic is not called any more.
-    reporter.shutdown().await;
-
-    result?;
-    if is_full {
-        // None of them is left by now, but whoever has started this has to know why it ends.
-        return Ok(args.max_sessions);
+        session_tasks.shutdown().await;
+        Ok(result?)
     }
-    Ok(task_count.load(Relaxed))
 }
 
 #[cfg(all(test, target_os = "linux", feature = "unshare"))]
@@ -1400,13 +1492,15 @@ mod dns_tcp_response_tests {
     fn session_count_guard_releases_count_on_early_exit() {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let result: Result<(), ()> = {
-            let _guard = SessionCountGuard::new(count.clone());
+            let _guard = SessionCountGuard::new(count.clone(), 1).unwrap();
             assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert!(SessionCountGuard::new(count.clone(), 1).is_none());
             Err(())
         };
 
         assert!(result.is_err());
         assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(SessionCountGuard::new(count, 0).is_none());
     }
 }
 

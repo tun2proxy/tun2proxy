@@ -181,7 +181,7 @@ fn default_queues() -> usize {
 /// a stack could accept one that later continues in another queue, whose stack does not know it and resets it. Now it is as
 /// if tun2proxy had started a moment later, and whoever has sent these packets repeats them.
 #[cfg(target_os = "linux")]
-fn discard_early_packets(queues: &[tun::AsyncDevice]) {
+fn discard_early_packets(queues: &[tun::Device]) {
     const MAX_PACKETS: usize = 10_000; // Only if new ones keep arriving, there can be more.
     let mut buf = [0; 64]; // The rest of each packet is lost as well.
     for queue in queues {
@@ -192,6 +192,9 @@ fn discard_early_packets(queues: &[tun::AsyncDevice]) {
 }
 
 /// Run the tun2proxy component with some arguments.
+///
+/// To stop it, cancel `shutdown_token`, and wait until this returns. Then the TUN device is closed. If the runtime is shut down
+/// instead, that can happen a moment later, because the threads for the queues of the device have to notice it first.
 pub async fn general_run_async(
     args: Args,
     tun_mtu: u16,
@@ -303,8 +306,8 @@ pub async fn general_run_async(
         tproxy_args = tproxy_args.skip_routing_loop_check(true);
     }
 
-    let device = tun::create_as_async(&tun_config)?;
-    let vnet_hdr = tun::AbstractDevice::vnet_hdr(&*device);
+    let device = tun::create(&tun_config)?;
+    let vnet_hdr = tun::AbstractDevice::vnet_hdr(&device);
     #[cfg(target_os = "linux")]
     if args.tap && vnet_hdr {
         let error = "a TAP device passed by --tun-fd must have been opened without IFF_VNET_HDR";
@@ -322,7 +325,7 @@ pub async fn general_run_async(
     #[cfg(target_os = "linux")]
     {
         while devices.len() < queues {
-            match devices[0].new_queue().and_then(|queue| Ok(tun::AsyncDevice::new(queue)?)) {
+            match devices[0].new_queue() {
                 Ok(queue) => devices.push(queue),
                 Err(err) => {
                     // By default, this is only an attempt.
@@ -342,7 +345,7 @@ pub async fn general_run_async(
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-    if let Ok(tun_name) = tun::AbstractDevice::tun_name(&*devices[0]) {
+    if let Ok(tun_name) = tun::AbstractDevice::tun_name(&devices[0]) {
         // Above line is equivalent to: `use tun::AbstractDevice; if let Ok(tun_name) = device.tun_name() {`
         tproxy_args = tproxy_args.tun_name(&tun_name);
     }
