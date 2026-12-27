@@ -19,11 +19,14 @@ FROM rust:latest AS glibc-builder
 ####################################################################################################
 FROM rust:latest AS musl-builder
 
+    # The C compiler is for the feature mimalloc.
+    RUN apt-get update && apt-get install -y --no-install-recommends musl-tools
+
     WORKDIR /worker
     COPY ./ .
     RUN ARCH=$(rustc -vV | sed -nE 's/host:\s*([^-]+).*/\1/p') \
         && rustup target add "$ARCH-unknown-linux-musl" \
-        && cargo build --release --target "$ARCH-unknown-linux-musl"
+        && cargo build --release --features mimalloc --target "$ARCH-unknown-linux-musl"
 
     RUN mkdir -p etc tmp \
         && touch etc/resolv.conf \

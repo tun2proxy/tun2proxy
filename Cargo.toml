@@ -29,6 +29,8 @@ udpgw = []
 daemonize = ["dep:daemonize", "dep:windows-service"]
 unshare = ["tokio/process", "bincode-next"]
 vsock = ["dep:tokio-vsock"]
+# A faster allocator for tun2proxy-bin if it is built for musl. It needs a C compiler for this target, such as musl-gcc.
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -106,6 +108,9 @@ tokio = { version = "1.54.2", default-features = false, optional = true, feature
     "process",
 ] }
 tokio-vsock = { version = "0.7.3", optional = true }
+
+[target.'cfg(all(target_env="musl", target_pointer_width="64"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
 [target.'cfg(target_os="windows")'.dependencies]
 windows-service = { version = "0.8.1", optional = true }

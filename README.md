@@ -65,6 +65,14 @@ Clone the repository and `cd` into the project folder. Then run the following:
 cargo build --release
 ```
 
+A static build for musl should have the feature `mimalloc`. The allocator of musl itself returns memory to the kernel all the
+time, and uploads over UDP only reach a third of the speed with it. The feature needs a C compiler for this target, for example the
+package `musl-tools` of Debian and Ubuntu:
+
+```
+cargo build --release --features mimalloc --target x86_64-unknown-linux-musl
+```
+
 ### Building Framework for Apple Devices
 
 To build an XCFramework for macOS and iOS, run the following:

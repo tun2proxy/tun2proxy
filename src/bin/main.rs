@@ -1,5 +1,11 @@
 use tun2proxy::{Args, BoxError};
 
+/// The allocator of musl returns even small pieces of memory to the kernel, only to need them again for the next packets. That
+/// can take almost half of the CPU time. This one keeps them.
+#[cfg(all(feature = "mimalloc", target_env = "musl", target_pointer_width = "64"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<(), BoxError> {
     dotenvy::dotenv().ok();
     let args = Args::parse_args();
