@@ -917,6 +917,8 @@ async fn handle_tcp_session(
     // the same read as the proxy's handshake reply. They are still buffered in
     // the handler and must reach the client before anything read later.
     let early = take_early_server_data(&proxy_handler).await?;
+    // The handshake is over, but the connection can last for a long time.
+    drop(proxy_handler);
     if !early.is_empty() {
         tcp_stack.write_all(&early).await?;
     }
@@ -1324,6 +1326,8 @@ where
     let mut proxy_handler = proxy_handler.lock().await;
     let dir = OutgoingDirection::ToServer;
     let (mut tx, mut rx) = (0, 0);
+    // Not in the future, because that would need the memory for as long as the session lasts.
+    let mut buf = vec![0_u8; 4096];
 
     loop {
         if proxy_handler.connection_established() {
@@ -1343,7 +1347,6 @@ where
             launched = true;
         }
 
-        let mut buf = [0_u8; 4096];
         let len = server.read(&mut buf).await?;
         if len == 0 {
             return Err("server closed accidentially".into());
