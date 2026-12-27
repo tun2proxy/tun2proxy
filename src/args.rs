@@ -4,6 +4,10 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use tproxy_config::IpCidr;
 
+/// The limits for `tcp_window`. A connection needs a few packets on the way, and so much memory is never needed.
+pub(crate) const MIN_TCP_WINDOW: u32 = 16 * 1024;
+pub(crate) const MAX_TCP_WINDOW: u32 = 256 * 1024 * 1024;
+
 #[macro_export]
 macro_rules! version_info {
     () => {
@@ -159,13 +163,20 @@ pub struct Args {
     #[arg(long, value_name = "seconds", default_value = "600")]
     pub tcp_timeout: u64,
 
-    /// MSS advertised in the SYN-ACK to the kernel side. By default the userspace
-    /// stack sends no MSS option, so the peer OS falls back to its own default
-    /// (e.g. 512 on macOS), fragmenting large first segments such as a TLS
-    /// ClientHello. Set this to the tunnel's (MTU - 40) to let the peer send big
-    /// segments. `None` keeps the previous behaviour (no option advertised).
+    /// The largest TCP segments that the clients may send, which is the MSS that is
+    /// announced to them [default: what fits into the MTU]. Less than that only helps if
+    /// the packets of a client pass a link with a smaller MTU before they get here.
     #[arg(long, value_name = "bytes")]
     pub tcp_mss: Option<u16>,
+
+    /// About how much data of a TCP connection can wait in the tunnel for the proxy, and
+    /// how much can be on the way to the client [default: 262144]. With more, transfers are
+    /// faster. But then small requests wait longer while others use the whole tunnel, and
+    /// connections with one side that is slower than the other need more memory. With less,
+    /// it is the other way round.
+    #[arg(long, value_name = "bytes", value_parser = clap::value_parser!(u32).range(i64::from(MIN_TCP_WINDOW)..=i64::from(MAX_TCP_WINDOW)))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_window: Option<u32>,
 
     /// Send the greeting, the credentials and the request to a SOCKS5 proxy at once, instead of waiting for its answer to
     /// each of them. That saves one round trip for each connection, or two with credentials, which matters if the proxy
@@ -283,6 +294,7 @@ impl Default for Args {
             mtu: tun::DEFAULT_MTU,
             tcp_timeout: 600,
             tcp_mss: None,
+            tcp_window: None,
             socks5_pipeline: false,
             #[cfg(target_os = "linux")]
             no_offload: false,
@@ -376,6 +388,11 @@ impl Args {
     #[cfg(target_os = "linux")]
     pub fn queues(&mut self, queues: usize) -> &mut Self {
         self.queues = Some(queues);
+        self
+    }
+
+    pub fn tcp_window(&mut self, tcp_window: u32) -> &mut Self {
+        self.tcp_window = Some(tcp_window);
         self
     }
 

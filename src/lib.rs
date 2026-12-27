@@ -501,6 +501,11 @@ where
     if let Some(mss) = args.tcp_mss {
         tcp_cfg.options = Some(vec![ipstack::TcpOptions::MaximumSegmentSize(mss)]);
     }
+    if let Some(window) = args.tcp_window {
+        let window = window.clamp(args::MIN_TCP_WINDOW, args::MAX_TCP_WINDOW);
+        tcp_cfg.max_unacked_bytes = window;
+        tcp_cfg.read_buffer_size = window as usize;
+    }
     ipstack_config.with_tcp_config(tcp_cfg);
     ipstack_config.udp_timeout(std::time::Duration::from_secs(args.udp_timeout));
 

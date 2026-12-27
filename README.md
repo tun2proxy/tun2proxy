@@ -297,7 +297,13 @@ Options:
   -b, --bypass <IP/CIDR>                   IPs used in routing setup which should bypass the tunnel, in the form of IP or IP/CIDR.
                                            Multiple IPs can be specified, e.g. --bypass 3.4.5.0/24 --bypass 5.6.7.8
       --tcp-timeout <seconds>              TCP timeout in seconds [default: 600]
-      --tcp-mss <bytes>                    MSS advertised in the SYN-ACK to the kernel side [default: none]
+      --tcp-mss <bytes>                    The largest TCP segments that the clients may send, which is the MSS that is announced to
+                                           them [default: what fits into the MTU]. Less than that only helps if the packets of a
+                                           client pass a link with a smaller MTU before they get here
+      --tcp-window <bytes>                 About how much data of a TCP connection can wait in the tunnel for the proxy, and how much can
+                                           be on the way to the client [default: 262144]. With more, transfers are faster. But then small
+                                           requests wait longer while others use the whole tunnel, and connections with one side that is
+                                           slower than the other need more memory. With less, it is the other way round
       --socks5-pipeline                    Send the greeting, the credentials and the request to a SOCKS5 proxy at once, instead of
                                            waiting for its answer to each of them. That saves one round trip for each connection, or
                                            two with credentials, which matters if the proxy is far away. Some proxies cannot deal
