@@ -31,8 +31,10 @@ const BROADCAST_FLAG: u8 = 0x80;
 const DISCOVER: u8 = 1;
 const OFFER: u8 = 2;
 const REQUEST: u8 = 3;
+const DECLINE: u8 = 4;
 const ACK: u8 = 5;
 const NAK: u8 = 6;
+const RELEASE: u8 = 7;
 
 /// Option codes (RFC 2132).
 mod option {
@@ -181,6 +183,20 @@ impl DhcpServer {
                 self.lease(ip, client, now + LEASE_TIME);
                 log::info!("DHCP: leasing {ip} to {}", format_mac(&request.mac));
                 Some(self.reply(&request, ACK, Some(ip)))
+            }
+            DECLINE => {
+                let ip = request.requested_ip?;
+                let lease = self.leases.get_mut(&ip).filter(|lease| lease.client == client)?;
+                log::warn!("DHCP: {ip} is already in use according to {}", format_mac(&request.mac));
+                // Do not offer the address for a while. No client has an empty identifier.
+                lease.client.clear();
+                lease.expiry = now + LEASE_TIME;
+                None
+            }
+            RELEASE => {
+                let lease = self.leases.get_mut(&request.client_ip).filter(|lease| lease.client == client)?;
+                lease.expiry = now;
+                None
             }
             _ => None,
         }
@@ -456,6 +472,39 @@ mod tests {
         let ip = discover(&mut server, MAC, now).unwrap();
         let options = [(option::REQUESTED_IP, &[192, 0, 2, 2][..]), (option::SERVER_ID, &[192, 0, 2, 1])];
         assert!(server.answer(&message(MAC, REQUEST, UNSPECIFIED, &options), now).is_none());
+        assert!(request(&mut server, OTHER_MAC, ip, now));
+    }
+
+    #[test]
+    fn declined_address_is_not_offered_for_a_while() {
+        let (mut server, now) = (server(), Instant::now());
+        let ip = discover(&mut server, MAC, now).unwrap();
+        let decline = |mac| message(mac, DECLINE, UNSPECIFIED, &[(option::REQUESTED_IP, &ip.octets())]);
+        assert!(server.answer(&decline(OTHER_MAC), now).is_none());
+        assert_eq!(
+            discover(&mut server, MAC, now),
+            Some(ip),
+            "only the client itself can decline the address"
+        );
+
+        assert!(server.answer(&decline(MAC), now).is_none());
+        assert_ne!(discover(&mut server, MAC, now), Some(ip));
+        assert!(!request(&mut server, MAC, ip, now + OFFER_TIME));
+        assert!(request(&mut server, MAC, ip, now + LEASE_TIME));
+    }
+
+    #[test]
+    fn released_address_is_available_to_others() {
+        let (mut server, now) = (server(), Instant::now());
+        let ip = discover(&mut server, MAC, now).unwrap();
+        assert!(request(&mut server, MAC, ip, now));
+        assert!(server.answer(&message(OTHER_MAC, RELEASE, ip, &[]), now).is_none());
+        assert!(
+            !request(&mut server, OTHER_MAC, ip, now),
+            "only the client itself can release the address"
+        );
+
+        assert!(server.answer(&message(MAC, RELEASE, ip, &[]), now).is_none());
         assert!(request(&mut server, OTHER_MAC, ip, now));
     }
 
