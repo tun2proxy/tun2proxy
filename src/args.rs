@@ -174,11 +174,12 @@ pub struct Args {
     #[serde(default)]
     pub socks5_pipeline: bool,
 
-    /// Exchange only packets that fit into the MTU with the kernel. By default, large
-    /// ones with the data of many segments are exchanged as well, which makes transfers
-    /// several times as fast. That needs a kernel which supports it, and a --tun-fd has
-    /// to be opened with IFF_VNET_HDR. With such a --tun-fd, this option only stops the
-    /// large packets that come from the kernel.
+    /// Exchange only packets that fit into the MTU with the kernel, both for the tunnel
+    /// and for datagrams to the proxy. By default, large ones with the data of many
+    /// segments or datagrams are exchanged as well, which makes transfers several times
+    /// as fast. That needs a kernel which supports it, and a --tun-fd has to be opened
+    /// with IFF_VNET_HDR. With such a --tun-fd, this option only stops the large packets
+    /// that come from the tunnel.
     #[cfg(target_os = "linux")]
     #[arg(long)]
     #[serde(default)]

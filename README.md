@@ -302,11 +302,11 @@ Options:
                                            waiting for its answer to each of them. That saves one round trip for each connection, or
                                            two with credentials, which matters if the proxy is far away. Some proxies cannot deal
                                            with it. The proxy must want the credentials if there are any in its URL
-      --no-offload                         Exchange only packets that fit into the MTU with the kernel. By default, large ones with
-                                           the data of many segments are exchanged as well, which makes transfers several times as
-                                           fast. That needs a kernel which supports it, and a --tun-fd has to be opened with
-                                           IFF_VNET_HDR. With such a --tun-fd, this option only stops the large packets that come
-                                           from the kernel
+      --no-offload                         Exchange only packets that fit into the MTU with the kernel, both for the tunnel and for
+                                           datagrams to the proxy. By default, large ones with the data of many segments or
+                                           datagrams are exchanged as well, which makes transfers several times as fast. That needs
+                                           a kernel which supports it, and a --tun-fd has to be opened with IFF_VNET_HDR. With such
+                                           a --tun-fd, this option only stops the large packets that come from the tunnel
       --queues <number>                    How many queues the tun interface has. Each has a task of its own, so more of them can use
                                            more CPUs [default: half of the CPUs, at most 4]. An interface that exists already has
                                            only one, unless it was made for several, for example with `ip tuntap add name tun0 mode

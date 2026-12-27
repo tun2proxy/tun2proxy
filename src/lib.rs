@@ -9,6 +9,8 @@ use crate::{
     no_proxy::NoProxyManager,
     session_info::{IpProtocol, SessionInfo},
     traffic_status::{report_traffic, traffic_status_update},
+    udp_relay::{DnsAnswers, Encapsulation, UdpRelay},
+    udp_socket::BatchSocket,
     virtual_dns::VirtualDns,
 };
 pub use clap::ValueEnum;
@@ -33,7 +35,6 @@ use tokio::{
 pub use tokio_util::sync::CancellationToken;
 use tproxy_config::is_private_ip;
 pub use tun::DEFAULT_MTU;
-use udp_stream::UdpStream;
 #[cfg(feature = "udpgw")]
 use udpgw::{UDPGW_KEEPALIVE_TIME, UDPGW_MAX_CONNECTIONS, UdpGwClientStream, UdpGwResponse};
 
@@ -54,6 +55,7 @@ pub const FORCE_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 
 mod android;
 mod args;
+mod buffer;
 #[cfg(target_os = "linux")]
 mod dhcp;
 mod directions;
@@ -71,6 +73,8 @@ mod socks;
 #[cfg(target_os = "linux")]
 mod tap;
 mod traffic_status;
+mod udp_relay;
+mod udp_socket;
 #[cfg(feature = "udpgw")]
 pub mod udpgw;
 mod virtual_dns;
@@ -345,22 +349,12 @@ async fn create_tcp_stream(connector: &ProxyConnector, peer: SocketAddr) -> std:
     Ok(stream)
 }
 
-async fn create_udp_stream(connector: &ProxyConnector, peer: SocketAddr) -> std::io::Result<UdpStream> {
-    match &connector.socket_queue {
-        None => {
-            let bind_addr = match peer {
-                SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
-                SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
-            };
-            let socket = UdpSocket::bind(bind_addr).await?;
-            socket.connect(peer).await?;
-            UdpStream::from_tokio(socket, peer).await
-        }
-        Some(queue) => {
-            let socket = queue.recv_udp(peer.ip().into()).await?;
-            socket.connect(peer).await?;
-            UdpStream::from_tokio(socket, peer).await
-        }
+/// A socket for datagrams to `peer`. One from the queue may have been open for a long time.
+async fn create_udp_socket(connector: &ProxyConnector, peer: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    match (&connector.socket_queue, peer) {
+        (None, SocketAddr::V4(_)) => std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)),
+        (None, SocketAddr::V6(_)) => std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+        (Some(queue), _) => queue.recv_udp(peer.ip().into()).await?.into_std(),
     }
 }
 
@@ -457,6 +451,10 @@ where
     let key = args.proxy.credentials.clone();
     let dns_addr = args.dns_addr;
     let ipv6_enabled = args.ipv6_enabled;
+    #[cfg(target_os = "linux")]
+    let joins_datagrams = !args.no_offload;
+    #[cfg(not(target_os = "linux"))]
+    let joins_datagrams = true;
     let virtual_dns_forwards = Arc::new(tokio::sync::Semaphore::new(VIRTUAL_DNS_MAX_FORWARDS));
     let virtual_dns = if args.dns == ArgDns::Virtual {
         Some(Arc::new(Mutex::new(VirtualDns::new(args.virtual_dns_pool))))
@@ -691,7 +689,8 @@ where
                         session_tasks.spawn(async move {
                             let _session_count = session_count;
                             let ty = args.proxy.proxy_type;
-                            let session = handle_udp_associate_session(udp, ty, proxy_handler, connector, ipv6_enabled, udp_timeout);
+                            let session =
+                                handle_udp_associate_session(udp, ty, proxy_handler, connector, ipv6_enabled, joins_datagrams, udp_timeout);
                             if let Err(err) = session.await {
                                 log::info!("Ending {info} with \"{err}\"");
                             }
@@ -1088,11 +1087,12 @@ async fn handle_udp_gateway_session(
 }
 
 async fn handle_udp_associate_session(
-    mut udp_stack: IpStackUdpStream,
+    udp_stack: IpStackUdpStream,
     proxy_type: ProxyType,
     proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
     connector: ProxyConnector,
     ipv6_enabled: bool,
+    joins_datagrams: bool,
     timeout: Duration,
 ) -> crate::Result<()> {
     use socks5_impl::{Address, StreamOperation, protocol::UdpHeader};
@@ -1125,69 +1125,21 @@ async fn handle_udp_associate_session(
         }
     };
 
-    let mut udp_server = create_udp_stream(&connector, udp_addr).await?;
-
-    let mut buf1 = [0_u8; 4096];
-    let mut buf2 = [0_u8; 4096];
-    loop {
-        tokio::select! {
-            len = udp_stack.read(&mut buf1) => {
-                let len = len?;
-                if len == 0 {
-                    break;
-                }
-                let buf1 = &buf1[..len];
-
-                traffic_status_update(len, 0);
-
-                if let ProxyType::Socks4 | ProxyType::Socks5 = proxy_type {
-                    let s5addr = if let Some(domain_name) = &domain_name {
-                        Address::DomainAddress(domain_name.clone().into(), session_info.dst.port())
-                    } else {
-                        session_info.dst.into()
-                    };
-
-                    // Add SOCKS5 UDP header to the incoming data
-                    let mut s5_udp_data = Vec::<u8>::new();
-                    UdpHeader::new(0, s5addr).write_to_stream(&mut s5_udp_data)?;
-                    s5_udp_data.extend_from_slice(buf1);
-
-                    udp_server.write_all(&s5_udp_data).await?;
-                } else {
-                    udp_server.write_all(buf1).await?;
-                }
-            }
-            len = udp_server.read(&mut buf2) => {
-                let len = len?;
-                if len == 0 {
-                    break;
-                }
-                let buf2 = &buf2[..len];
-
-                traffic_status_update(0, len);
-
-                if let ProxyType::Socks4 | ProxyType::Socks5 = proxy_type {
-                    // Remove SOCKS5 UDP header from the server data
-                    let header = UdpHeader::retrieve_from_stream(&mut &buf2[..])?;
-                    let data = &buf2[header.len()..];
-
-                    let buf = if session_info.dst.port() == DNS_PORT {
-                        let mut message = dns::parse_data_to_dns_message(data, false)?;
-                        if !ipv6_enabled {
-                            dns::remove_ipv6_entries(&mut message);
-                        }
-                        message.to_vec()?
-                    } else {
-                        data.to_vec()
-                    };
-
-                    udp_stack.write_all(&buf).await?;
-                } else {
-                    udp_stack.write_all(buf2).await?;
-                }
-            }
-        }
-    }
+    let udp_server = BatchSocket::connect(create_udp_socket(&connector, udp_addr).await?, udp_addr, joins_datagrams)?;
+    let encapsulation = if let ProxyType::Socks4 | ProxyType::Socks5 = proxy_type {
+        let port = session_info.dst.port();
+        let destination = match domain_name {
+            Some(domain_name) => Address::DomainAddress(domain_name.into(), port),
+            None => session_info.dst.into(),
+        };
+        let mut header = Vec::new();
+        UdpHeader::new(0, destination).write_to_stream(&mut header)?;
+        let dns = (port == DNS_PORT).then_some(DnsAnswers { ipv6_enabled });
+        Encapsulation::Socks5 { header, dns }
+    } else {
+        Encapsulation::None
+    };
+    UdpRelay::new(udp_stack, udp_server, encapsulation).run().await?;
 
     log::info!("Ending {session_info}");
 
