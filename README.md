@@ -65,6 +65,9 @@ Clone the repository and `cd` into the project folder. Then run the following:
 cargo build --release
 ```
 
+At the moment, this takes patched versions of [ipstack](https://github.com/blechschmidt/ipstack) and
+[tun](https://github.com/blechschmidt/rust-tun) from GitHub, see `[patch.crates-io]` in [Cargo.toml](Cargo.toml).
+
 A static build for musl should have the feature `mimalloc`. The allocator of musl itself returns memory to the kernel all the
 time, and uploads over UDP only reach a third of the speed with it. The feature needs a C compiler for this target, for example the
 package `musl-tools` of Debian and Ubuntu:

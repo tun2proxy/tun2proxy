@@ -13,10 +13,7 @@ use std::{
     task::{Context, Poll, ready},
     time::Instant,
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    task::coop,
-};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub(crate) type MacAddr = [u8; 6];
 
@@ -25,6 +22,9 @@ const MAX_NEIGHBORS: usize = 4096;
 /// Neighbor discovery messages with any other hop limit may come from outside of the segment and are invalid.
 const NDP_HOP_LIMIT: u8 = 255;
 const TTL: u8 = 64;
+/// How many frames that are not for the IP stack may follow each other until the task has to let others run. The budget that the
+/// runtime gives to tasks does not help here, because the IP stack runs without it.
+const MAX_FRAMES_PER_POLL: usize = 64;
 
 /// Wraps a TAP device such that IP packets can be read from and written to it as if it were a TUN device.
 pub(crate) struct TapDevice<D> {
@@ -64,13 +64,10 @@ impl<D: AsyncWrite + Unpin> TapDevice<D> {
 impl<D: AsyncRead + AsyncWrite + Unpin> AsyncRead for TapDevice<D> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        loop {
-            // Frames that are not for the IP stack do not end this loop, so do not let many of them in a row block the task.
-            let budget = ready!(coop::poll_proceed(cx));
+        for _ in 0..MAX_FRAMES_PER_POLL {
             ready!(this.poll_send_reply(cx));
             let mut frame = ReadBuf::new(&mut this.rx_frame);
             ready!(Pin::new(&mut this.device).poll_read(cx, &mut frame))?;
-            budget.made_progress();
             if frame.filled().is_empty() {
                 return Poll::Ready(Ok(()));
             }
@@ -83,6 +80,8 @@ impl<D: AsyncRead + AsyncWrite + Unpin> AsyncRead for TapDevice<D> {
                 None => {}
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -515,6 +514,43 @@ mod tests {
         ] {
             assert!(matches!(gateway.receive(&frame), Some(Received::Packet(_))));
         }
+    }
+
+    /// A device that always has another frame for a different host.
+    struct Flood(usize);
+
+    impl AsyncRead for Flood {
+        fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            self.0 += 1;
+            assert!(self.0 <= 10_000, "the task does not let others run");
+            buf.put_slice(&udp_frame(OTHER_MAC, "10.0.0.2", "192.0.2.1"));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Flood {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_for_other_hosts_do_not_block_the_task() {
+        let mut device = TapDevice::new(Flood(0), 1500, gateway());
+        let mut buf = [0; 1500];
+        // The IP stack reads from its device without the budget of the runtime, too.
+        let is_pending = tokio::task::unconstrained(std::future::poll_fn(|cx| {
+            Poll::Ready(Pin::new(&mut device).poll_read(cx, &mut ReadBuf::new(&mut buf)).is_pending())
+        }));
+        assert!(is_pending.await);
     }
 
     #[tokio::test]

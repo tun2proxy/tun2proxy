@@ -141,3 +141,9 @@ serde_json = "1.0.157"
 lto = "fat"
 codegen-units = 1
 # strip = "symbols"
+
+# tun2proxy uses functions of these two crates that are not in a published version yet, so take them from these forks.
+# Once there are releases with these functions, this section can go away, and the versions above have to be raised.
+[patch.crates-io]
+ipstack = { git = "https://github.com/blechschmidt/ipstack", rev = "d7dbf7e184059b849b64f5a0df5daad66d1565f8" }
+tun = { git = "https://github.com/blechschmidt/rust-tun", rev = "c1997ffb4b470b62caeac0b82766f20f90857c6a" }
