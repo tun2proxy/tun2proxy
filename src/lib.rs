@@ -8,6 +8,7 @@ use crate::{
     http::HttpManager,
     no_proxy::NoProxyManager,
     session_info::{IpProtocol, SessionInfo},
+    traffic_status::{report_traffic, traffic_status_update},
     virtual_dns::VirtualDns,
 };
 pub use clap::ValueEnum;
@@ -489,6 +490,8 @@ where
     let tcp_timeout = Duration::from_secs(args.tcp_timeout);
     let udp_timeout = Duration::from_secs(args.udp_timeout);
     let mut is_full = false;
+    let mut reporter = tokio::task::JoinSet::new();
+    reporter.spawn(report_traffic());
     use std::sync::atomic::Ordering::Relaxed;
 
     let result: std::io::Result<()> = 'run: loop {
@@ -668,6 +671,8 @@ where
     shutdown_token.cancel();
     session_tasks.abort_all();
     while session_tasks.join_next().await.is_some() {}
+    // From now on, the callback for the traffic is not called any more.
+    reporter.shutdown().await;
 
     result?;
     if is_full {
@@ -829,17 +834,13 @@ async fn query_dns_over_tcp(
     request.extend_from_slice(&len.to_be_bytes());
     request.extend_from_slice(query);
     server.write_all(&request).await?;
-    if let Err(e) = crate::traffic_status::traffic_status_update(request.len(), 0) {
-        log::debug!("Record traffic status error: {e}");
-    }
+    traffic_status_update(request.len(), 0);
 
     let mut response_len = [0_u8; 2];
     server.read_exact(&mut response_len).await?;
     let mut response = vec![0_u8; usize::from(u16::from_be_bytes(response_len))];
     server.read_exact(&mut response).await?;
-    if let Err(e) = crate::traffic_status::traffic_status_update(0, response_len.len() + response.len()) {
-        log::debug!("Record traffic status error: {e}");
-    }
+    traffic_status_update(0, response_len.len() + response.len());
     let mut message = dns::parse_data_to_dns_message(&response, false)?;
     dns::remove_address_entries(&mut message);
     Ok(dns::serialize_for_datagram(&message, limit)?)
@@ -858,9 +859,7 @@ where
             n => {
                 total += n as u64;
                 let (tx, rx) = if is_tx { (n, 0) } else { (0, n) };
-                if let Err(e) = crate::traffic_status::traffic_status_update(tx, rx) {
-                    log::debug!("Record traffic status error: {e}");
-                }
+                traffic_status_update(tx, rx);
                 writer.write_all(&buf[..n]).await?;
             }
         }
@@ -992,7 +991,7 @@ async fn handle_udp_gateway_session(
                         break;
                     }
                 };
-                crate::traffic_status::traffic_status_update(read_len, 0)?;
+                traffic_status_update(read_len, 0);
                 let sn = stream.serial_number();
                 if let Err(e) = UdpGwClient::send_udpgw_packet(ipv6_enabled, &tmp_buf[0..read_len], udp_dst, sn, &mut writer).await {
                     log::info!("[UdpGw] Ending stream {} {} <> {} with send_udpgw_packet {}", sn, tcp_local_addr, udp_dst, e);
@@ -1008,7 +1007,7 @@ async fn handle_udp_gateway_session(
             // the stream alive while idle ones are still closed after udp_timeout.
             ret = UdpGwClient::recv_udpgw_packet_csafe(udp_mtu, udp_timeout, &mut reader, &mut recv_acc) => {
                 if let Ok((len, _)) = ret {
-                    crate::traffic_status::traffic_status_update(0, len)?;
+                    traffic_status_update(0, len);
                 }
                 match ret {
                     Err(e) => {
@@ -1064,7 +1063,7 @@ async fn handle_udp_gateway_session(
     if reusable && recv_acc.is_empty() {
         match UdpGwClient::send_udpgw_close_packet(sn, &mut writer).await {
             Ok(len) => {
-                crate::traffic_status::traffic_status_update(len, 0)?;
+                traffic_status_update(len, 0);
                 stream.update_activity();
                 udpgw_client.store_server_connection_full(stream, reader, writer).await;
             }
@@ -1130,7 +1129,7 @@ async fn handle_udp_associate_session(
                 }
                 let buf1 = &buf1[..len];
 
-                crate::traffic_status::traffic_status_update(len, 0)?;
+                traffic_status_update(len, 0);
 
                 if let ProxyType::Socks4 | ProxyType::Socks5 = proxy_type {
                     let s5addr = if let Some(domain_name) = &domain_name {
@@ -1156,7 +1155,7 @@ async fn handle_udp_associate_session(
                 }
                 let buf2 = &buf2[..len];
 
-                crate::traffic_status::traffic_status_update(0, len)?;
+                traffic_status_update(0, len);
 
                 if let ProxyType::Socks4 | ProxyType::Socks5 = proxy_type {
                     // Remove SOCKS5 UDP header from the server data
@@ -1227,14 +1226,14 @@ async fn handle_dns_over_tcp_session(
 
                 server.write_all(&buf).await?;
 
-                crate::traffic_status::traffic_status_update(buf.len(), 0)?;
+                traffic_status_update(buf.len(), 0);
             }
             len = server.read(&mut buf2) => {
                 let len = len?;
                 if len == 0 {
                     break;
                 }
-                crate::traffic_status::traffic_status_update(0, len)?;
+                traffic_status_update(0, len);
 
                 for packet in decode_dns_tcp_responses(&mut response_buffer, &buf2[..len], ipv6_enabled)? {
                     udp_stack.write_all(&packet).await?;
@@ -1357,7 +1356,7 @@ where
             tx += len;
         }
     }
-    crate::traffic_status::traffic_status_update(tx, rx)?;
+    traffic_status_update(tx, rx);
     Ok(proxy_handler.get_udp_associate())
 }
 

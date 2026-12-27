@@ -553,7 +553,7 @@ impl UdpGwClient {
                     }
                 }
             }
-            crate::traffic_status::traffic_status_update(tx, rx)?;
+            crate::traffic_status::traffic_status_update(tx, rx);
         }
         log::info!("udpgw: heartbeat task exiting");
         Ok(())
