@@ -64,6 +64,7 @@ mod general_api;
 mod http;
 mod no_proxy;
 mod proxy_handler;
+mod relay;
 mod session_info;
 pub mod socket_transfer;
 mod socks;
@@ -891,27 +892,6 @@ async fn query_dns_over_tcp(
     Ok(dns::serialize_for_datagram(&message, limit)?)
 }
 
-async fn copy_and_record_traffic<R, W>(reader: &mut R, writer: &mut W, is_tx: bool) -> tokio::io::Result<u64>
-where
-    R: tokio::io::AsyncRead + Unpin + ?Sized,
-    W: tokio::io::AsyncWrite + Unpin + ?Sized,
-{
-    let mut buf = vec![0; 8192];
-    let mut total = 0;
-    loop {
-        match reader.read(&mut buf).await? {
-            0 => break, // EOF
-            n => {
-                total += n as u64;
-                let (tx, rx) = if is_tx { (n, 0) } else { (0, n) };
-                traffic_status_update(tx, rx);
-                writer.write_all(&buf[..n]).await?;
-            }
-        }
-    }
-    Ok(total)
-}
-
 async fn handle_tcp_session(
     mut tcp_stack: IpStackTcpStream,
     proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
@@ -941,25 +921,7 @@ async fn handle_tcp_session(
         tcp_stack.write_all(&early).await?;
     }
 
-    let (mut t_rx, mut t_tx) = tokio::io::split(tcp_stack);
-    let (mut s_rx, mut s_tx) = tokio::io::split(server);
-
-    let res = tokio::join!(
-        async move {
-            let r = copy_and_record_traffic(&mut t_rx, &mut s_tx, true).await;
-            if let Err(err) = s_tx.shutdown().await {
-                log::trace!("{session_info} s_tx shutdown error {err}");
-            }
-            r
-        },
-        async move {
-            let r = copy_and_record_traffic(&mut s_rx, &mut t_tx, false).await;
-            if let Err(err) = t_tx.shutdown().await {
-                log::trace!("{session_info} t_tx shutdown error {err}");
-            }
-            r
-        },
-    );
+    let res = relay::relay(&mut tcp_stack, &mut server).await;
     log::info!("Ending {session_info} with {res:?}");
 
     Ok(())
