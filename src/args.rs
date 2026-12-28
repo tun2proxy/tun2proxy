@@ -277,8 +277,8 @@ impl Args {
     pub fn parse_args() -> Self {
         let args = <Self as ::clap::Parser>::parse();
         #[cfg(target_os = "linux")]
-        if !args.setup && args.tun.is_none() {
-            eprintln!("Missing required argument, '--tun' must present when '--setup' is not used.");
+        if !args.setup && args.tun.is_none() && args.tun_fd.is_none() {
+            eprintln!("Missing required argument, '--tun' or '--tun-fd' must be present when '--setup' is not used.");
             std::process::exit(-1);
         }
         args
