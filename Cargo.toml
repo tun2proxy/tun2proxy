@@ -118,6 +118,11 @@ nix = { version = "0.32.0", default-features = false, features = [
     "uio",
 ] }
 
+[dev-dependencies]
+tokio = { version = "1.54.2", default-features = false, features = [
+    "test-util",
+] }
+
 [build-dependencies]
 chrono = { version = "0.4.46", default-features = false, features = [
     "clock",

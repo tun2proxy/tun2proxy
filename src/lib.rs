@@ -21,6 +21,7 @@ use std::{
     io::ErrorKind,
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -466,7 +467,6 @@ where
     #[cfg(feature = "udpgw")]
     let udpgw_client = args.udpgw_server.map(|addr| {
         log::info!("UDP Gateway enabled, server: {addr}");
-        use std::time::Duration;
         let client = Arc::new(UdpGwClient::new(
             mtu,
             args.udpgw_connections.unwrap_or(UDPGW_MAX_CONNECTIONS),
@@ -486,6 +486,8 @@ where
 
     let task_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut session_tasks = tokio::task::JoinSet::new();
+    let tcp_timeout = Duration::from_secs(args.tcp_timeout);
+    let udp_timeout = Duration::from_secs(args.udp_timeout);
     use std::sync::atomic::Ordering::Relaxed;
 
     let result: std::io::Result<()> = 'run: loop {
@@ -528,12 +530,15 @@ where
                 };
                 let proxy_handler = match mgr.new_proxy_handler(info, domain_name, false).await {
                     Ok(proxy_handler) => proxy_handler,
-                    Err(err) => break 'run Err(err),
+                    Err(err) => {
+                        log::error!("{info} error \"{err}\"");
+                        continue;
+                    }
                 };
                 let connector = connector.clone();
                 session_tasks.spawn(async move {
                     let _session_count = session_count;
-                    if let Err(err) = handle_tcp_session(tcp, proxy_handler, connector).await {
+                    if let Err(err) = handle_tcp_session(tcp, proxy_handler, connector, tcp_timeout).await {
                         log::error!("{info} error \"{err}\"");
                     }
                 });
@@ -557,12 +562,15 @@ where
                         info.protocol = IpProtocol::Tcp;
                         let proxy_handler = match mgr.new_proxy_handler(info, None, false).await {
                             Ok(proxy_handler) => proxy_handler,
-                            Err(err) => break 'run Err(err),
+                            Err(err) => {
+                                log::error!("{info} error \"{err}\"");
+                                continue;
+                            }
                         };
                         let connector = connector.clone();
                         session_tasks.spawn(async move {
                             let _session_count = session_count;
-                            if let Err(err) = handle_dns_over_tcp_session(udp, proxy_handler, connector, ipv6_enabled).await {
+                            if let Err(err) = handle_dns_over_tcp_session(udp, proxy_handler, connector, ipv6_enabled, udp_timeout).await {
                                 log::error!("{info} error \"{err}\"");
                             }
                         });
@@ -606,7 +614,10 @@ where
                     let tcpinfo = SessionInfo::new(tcp_src, udpgw.get_udpgw_server_addr(), IpProtocol::Tcp);
                     let proxy_handler = match mgr.new_proxy_handler(tcpinfo, None, false).await {
                         Ok(proxy_handler) => proxy_handler,
-                        Err(err) => break 'run Err(err),
+                        Err(err) => {
+                            log::error!("{info} error \"{err}\"");
+                            continue;
+                        }
                     };
                     let connector = connector.clone();
                     session_tasks.spawn(async move {
@@ -628,7 +639,8 @@ where
                         session_tasks.spawn(async move {
                             let _session_count = session_count;
                             let ty = args.proxy.proxy_type;
-                            if let Err(err) = handle_udp_associate_session(udp, ty, proxy_handler, connector, ipv6_enabled).await {
+                            let session = handle_udp_associate_session(udp, ty, proxy_handler, connector, ipv6_enabled, udp_timeout);
+                            if let Err(err) = session.await {
                                 log::info!("Ending {info} with \"{err}\"");
                             }
                         });
@@ -853,6 +865,7 @@ async fn handle_tcp_session(
     mut tcp_stack: IpStackTcpStream,
     proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
     connector: ProxyConnector,
+    timeout: Duration,
 ) -> crate::Result<()> {
     let (session_info, server_addr) = {
         let handler = proxy_handler.lock().await;
@@ -864,7 +877,7 @@ async fn handle_tcp_session(
 
     log::info!("Beginning {session_info}");
 
-    if let Err(e) = handle_proxy_session(&mut server, proxy_handler.clone()).await {
+    if let Err(e) = handle_proxy_session_within(timeout, &mut server, proxy_handler.clone()).await {
         tcp_stack.shutdown().await?;
         return Err(e);
     }
@@ -926,7 +939,8 @@ async fn handle_udp_gateway_session(
             }
             None => {
                 let mut tcp_server_stream = create_tcp_stream(&connector, proxy_server_addr).await?;
-                if let Err(e) = handle_proxy_session(&mut tcp_server_stream, proxy_handler).await {
+                let timeout = Duration::from_secs(udp_timeout);
+                if let Err(e) = handle_proxy_session_within(timeout, &mut tcp_server_stream, proxy_handler).await {
                     return Err(format!("udpgw connection error: {e}").into());
                 }
                 break UdpGwClientStream::new(tcp_server_stream);
@@ -1064,6 +1078,7 @@ async fn handle_udp_associate_session(
     proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
     connector: ProxyConnector,
     ipv6_enabled: bool,
+    timeout: Duration,
 ) -> crate::Result<()> {
     use socks5_impl::{Address, StreamOperation, protocol::UdpHeader};
 
@@ -1090,7 +1105,7 @@ async fn handle_udp_associate_session(
         Some(udp_addr) => (None, udp_addr),
         None => {
             let mut server = connect_to_proxy(&connector, server_addr).await?;
-            let udp_addr = handle_proxy_session(&mut server, proxy_handler).await?;
+            let udp_addr = handle_proxy_session_within(timeout, &mut server, proxy_handler).await?;
             (Some(server), udp_addr.ok_or("udp associate failed")?)
         }
     };
@@ -1169,6 +1184,7 @@ async fn handle_dns_over_tcp_session(
     proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
     connector: ProxyConnector,
     ipv6_enabled: bool,
+    timeout: Duration,
 ) -> crate::Result<()> {
     let (session_info, server_addr) = {
         let handler = proxy_handler.lock().await;
@@ -1180,7 +1196,7 @@ async fn handle_dns_over_tcp_session(
 
     log::info!("Beginning {session_info}");
 
-    let _ = handle_proxy_session(&mut server, proxy_handler).await?;
+    let _ = handle_proxy_session_within(timeout, &mut server, proxy_handler).await?;
 
     let mut buf1 = [0_u8; 4096];
     let mut buf2 = [0_u8; 4096];
@@ -1267,6 +1283,21 @@ async fn take_early_server_data(proxy_handler: &Arc<Mutex<dyn ProxyHandler>>) ->
     let data = handler.peek_data(OutgoingDirection::ToClient).buffer.to_vec();
     handler.consume_data(OutgoingDirection::ToClient, data.len());
     Ok(data)
+}
+
+/// Gives the proxy only so much time. One that accepts connections, but never answers, would use up all sessions otherwise.
+async fn handle_proxy_session_within<S>(
+    timeout: Duration,
+    server: &mut S,
+    proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
+) -> crate::Result<Option<SocketAddr>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(timeout, handle_proxy_session(server, proxy_handler)).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("the proxy has not answered within {timeout:?}").into()),
+    }
 }
 
 /// This function is used to handle the business logic of tun2proxy and SOCKS5 server.
@@ -1479,5 +1510,156 @@ mod early_server_data_tests {
         from_server(&handler, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await;
         assert!(handler.lock().await.connection_established());
         assert!(take_early_server_data(&handler).await.unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, ready},
+    };
+    use tokio::{
+        io::ReadBuf,
+        net::TcpListener,
+        sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        task::JoinHandle,
+        time::Instant,
+    };
+
+    const TCP: u8 = 6;
+    const UDP: u8 = 17;
+
+    /// A device whose packets come from the test and go there.
+    struct TestDevice {
+        to_stack: UnboundedReceiver<Vec<u8>>,
+        from_stack: UnboundedSender<Vec<u8>>,
+    }
+
+    impl AsyncRead for TestDevice {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            if let Some(packet) = ready!(self.to_stack.poll_recv(cx)) {
+                buf.put_slice(&packet);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for TestDevice {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            let _ = self.from_stack.send(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn checksum(data: &[u8]) -> [u8; 2] {
+        let sum: u32 = data.chunks(2).map(|pair| u32::from(u16::from_be_bytes([pair[0], pair[1]]))).sum();
+        let sum = (sum & 0xffff) + (sum >> 16);
+        (!((sum & 0xffff) + (sum >> 16)) as u16).to_be_bytes()
+    }
+
+    /// The first packet of a connection from `src` to port 443 of `dst`, or a datagram without data.
+    fn first_packet(protocol: u8, src: &str, dst: &str) -> Vec<u8> {
+        let mut segment = vec![0; if protocol == TCP { 20 } else { 8 }];
+        segment[..4].copy_from_slice(&[0x9c, 0x40, 1, 187]);
+        let len = segment.len() as u8;
+        let checksum_at = if protocol == TCP {
+            segment[12..16].copy_from_slice(&[5 << 4, 2, 0xff, 0xff]);
+            16
+        } else {
+            segment[5] = len;
+            6
+        };
+        let octets = |address: &str| match address.parse().unwrap() {
+            IpAddr::V4(address) => address.octets().to_vec(),
+            IpAddr::V6(address) => address.octets().to_vec(),
+        };
+        let addresses = [octets(src), octets(dst)].concat();
+        let sum = checksum(&[&addresses[..], &[0, protocol, 0, len], &segment].concat());
+        segment[checksum_at..checksum_at + 2].copy_from_slice(&sum);
+        if addresses.len() > 8 {
+            return [&[0x60, 0, 0, 0, 0, len, protocol, 64], &addresses[..], &segment].concat();
+        }
+        let mut header = [&[0x45, 0, 0, 20 + len, 0, 0, 0x40, 0, 64, protocol, 0, 0], &addresses[..]].concat();
+        let sum = checksum(&header);
+        header[10..12].copy_from_slice(&sum);
+        [header, segment].concat()
+    }
+
+    /// tun2proxy, with the test in the place of its device and of its proxy.
+    struct Tunnel {
+        to_stack: UnboundedSender<Vec<u8>>,
+        from_stack: UnboundedReceiver<Vec<u8>>,
+        proxy: TcpListener,
+        shutdown_token: CancellationToken,
+        task: JoinHandle<crate::Result<usize>>,
+    }
+
+    impl Tunnel {
+        async fn start(proxy_type: &str) -> Self {
+            let proxy = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let url = format!("{proxy_type}://{}", proxy.local_addr().unwrap());
+            let mut args = Args::default();
+            args.proxy(ProxyParameters::try_from(url.as_str()).unwrap());
+            let ((to_stack, from_test), (to_test, from_stack)) = (unbounded_channel(), unbounded_channel());
+            let device = TestDevice {
+                to_stack: from_test,
+                from_stack: to_test,
+            };
+            let shutdown_token = CancellationToken::new();
+            let task = tokio::spawn(run(device, 1500, args, shutdown_token.clone()));
+            Self {
+                to_stack,
+                from_stack,
+                proxy,
+                shutdown_token,
+                task,
+            }
+        }
+
+        async fn stop(self) {
+            self.shutdown_token.cancel();
+            assert_eq!(self.task.await.unwrap().unwrap(), 0, "sessions are left");
+        }
+    }
+
+    /// SOCKS4 has no IPv6. That only concerns those who try to use it.
+    #[tokio::test]
+    async fn a_connection_that_the_proxy_does_not_support_ends_alone() {
+        let mut tunnel = Tunnel::start("socks4").await;
+        tunnel.to_stack.send(first_packet(TCP, "fd00::2", "2001:db8::1")).unwrap();
+        tunnel.from_stack.recv().await.expect("the tunnel has ended");
+
+        tunnel.to_stack.send(first_packet(TCP, "10.0.0.2", "192.0.2.1")).unwrap();
+        let (mut proxy, _) = tunnel.proxy.accept().await.unwrap();
+        let mut request = [0; 8];
+        proxy.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [4, 1, 1, 187, 192, 0, 2, 1]);
+        tunnel.stop().await;
+    }
+
+    /// It has accepted the connection, but that is all. Without a limit, the session would be there for as long as the proxy is.
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_that_does_not_answer_is_given_up() {
+        for (proxy_type, protocol, seconds) in [("socks5", TCP, 600), ("socks4", TCP, 600), ("http", TCP, 600), ("socks5", UDP, 10)] {
+            let tunnel = Tunnel::start(proxy_type).await;
+            let start = Instant::now();
+            tunnel.to_stack.send(first_packet(protocol, "10.0.0.2", "192.0.2.1")).unwrap();
+            let (mut proxy, _) = tunnel.proxy.accept().await.unwrap();
+            let mut request = Vec::new();
+            proxy.read_to_end(&mut request).await.unwrap();
+            assert!(!request.is_empty());
+            assert_eq!(start.elapsed().as_secs(), seconds, "with {proxy_type} and protocol {protocol}");
+            tunnel.stop().await;
+        }
     }
 }
