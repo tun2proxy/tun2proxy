@@ -23,8 +23,12 @@ const MAX_PIECES: usize = 64;
 
 /// What the relay needs of the connection in the tunnel.
 pub(crate) trait Client: AsyncWrite + Unpin {
-    /// Fills `bufs` with the data that has arrived, and returns how many of them. That is 0 at the end of the data.
+    /// Fills `bufs` with the data that has arrived, and returns how many of them. That is 0 at the end of the data, but also after
+    /// a reset, which `error` tells.
     fn poll_fill_bufs<'a>(&'a mut self, cx: &mut Context<'_>, bufs: &mut [IoSlice<'a>]) -> Poll<io::Result<usize>>;
+
+    /// Why the connection was broken off, if there is less data than the client wanted to send.
+    fn error(&self) -> Option<io::Error>;
 
     /// Marks the first `len` bytes of this data as passed on.
     fn consume(&mut self, len: usize);
@@ -36,6 +40,10 @@ pub(crate) trait Client: AsyncWrite + Unpin {
 impl Client for IpStackTcpStream {
     fn poll_fill_bufs<'a>(&'a mut self, cx: &mut Context<'_>, bufs: &mut [IoSlice<'a>]) -> Poll<io::Result<usize>> {
         Pin::new(self).poll_fill_buf_vectored(cx, bufs)
+    }
+
+    fn error(&self) -> Option<io::Error> {
+        IpStackTcpStream::error(self)
     }
 
     fn consume(&mut self, len: usize) {
@@ -92,7 +100,7 @@ enum Progress {
     /// So many bytes have been passed on.
     Copying(u64),
     /// Nothing more will come, so the receiver gets to know that.
-    Closing(io::Result<u64>),
+    Closing(u64),
     Done(io::Result<u64>),
 }
 
@@ -107,10 +115,13 @@ impl Progress {
         }
     }
 
-    /// Goes on from `Copying` after its end or an error.
+    /// Goes on from `Copying` after its end or an error. The receiver must not take an error for a normal end, so it does not get one.
     fn finish_copy(&mut self, result: io::Result<()>) {
         if let Self::Copying(total) = *self {
-            *self = Self::Closing(result.map(|()| total));
+            *self = match result {
+                Ok(()) => Self::Closing(total),
+                Err(err) => Self::Done(Err(err)),
+            };
         }
     }
 
@@ -119,8 +130,8 @@ impl Progress {
         if let Err(err) = result {
             log::trace!("{name} shutdown error {err}");
         }
-        if let Self::Closing(result) = self {
-            *self = Self::Done(std::mem::replace(result, Ok(0)));
+        if let Self::Closing(total) = *self {
+            *self = Self::Done(Ok(total));
         }
     }
 
@@ -145,7 +156,8 @@ struct Relay<'a, C, S> {
 /// Passes data on in both directions until both have ended, and returns how many bytes that were: first those from
 /// the client to the server, then the others.
 ///
-/// If one side has nothing more to send, the other one gets to know that, but can still send.
+/// If one side has nothing more to send, the other one gets to know that, but can still send. After an error, it is up to the
+/// caller to break the connection to the receiver off.
 pub(crate) async fn relay<C, S>(client: &mut C, server: &mut S) -> (io::Result<u64>, io::Result<u64>)
 where
     C: Client,
@@ -201,6 +213,11 @@ where
         if self.download.is_copying()
             && let Poll::Ready(result) = self.poll_copy_download(cx)
         {
+            // Without the server, nobody takes the rest, and the client may wait for an answer that will never come. But what a client
+            // has sent before it was gone still has to arrive. Nothing can follow that, so this direction then ends by itself.
+            if result.is_err() && !self.is_client_gone(cx) {
+                self.upload.finish_copy(Err(io::ErrorKind::ConnectionAborted.into()));
+            }
             self.download.finish_copy(result);
         }
         if let Progress::Closing(_) = self.download
@@ -215,7 +232,7 @@ where
             let mut bufs = [IoSlice::new(&[]); MAX_PIECES];
             let count = ready!(self.client.poll_fill_bufs(cx, &mut bufs))?;
             if count == 0 {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(self.client.error().map_or(Ok(()), Err));
             }
             let len = ready!(self.server.poll_send(cx, &bufs[..count]))?;
             if len == 0 {
@@ -227,19 +244,31 @@ where
         }
     }
 
+    /// Whether the connection to the client has ended. A write fails then, even without data. If this happens later, the client wakes
+    /// the task.
+    fn is_client_gone(&mut self, cx: &mut Context<'_>) -> bool {
+        matches!(Pin::new(&mut *self.client).poll_write(cx, &[]), Poll::Ready(Err(_)))
+    }
+
+    /// The kernel reports only once that the connection broke. If the upload got that, there is just an end for the download, which looks
+    /// normal. `BrokenPipe` means that the server has sent its normal end before.
+    fn check_end_of_server(&self) -> io::Result<()> {
+        match &self.upload {
+            Progress::Done(Err(err)) if err.kind() != io::ErrorKind::BrokenPipe => Err(err.kind().into()),
+            _ => Ok(()),
+        }
+    }
+
     fn poll_copy_download(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
-            // A client that has nothing more to send may only wait for the rest of the answer. But it can also be gone.
-            // Then a write fails, even without data, and the server may have no reason to send anything or to close
-            // the connection. If this happens later, the client wakes the task.
-            if !self.upload.is_copying()
-                && let Poll::Ready(Err(err)) = Pin::new(&mut *self.client).poll_write(cx, &[])
-            {
-                return Poll::Ready(Err(err));
+            // A client that has nothing more to send may only wait for the rest of the answer. But it can also be gone, and the
+            // server may have no reason to send anything or to close the connection.
+            if !self.upload.is_copying() && self.is_client_gone(cx) {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
             let len = ready!(self.client.poll_write_from(cx, self.server))?;
             if len == 0 {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(self.check_end_of_server());
             }
             self.download.add(len);
             traffic_status_update(0, len);
@@ -257,6 +286,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
         task::Waker,
+        time::Duration,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
 
@@ -272,6 +302,8 @@ mod tests {
         unsent: Vec<u8>,
         /// The most data that has been passed on at once.
         max_len: usize,
+        /// Its end has been read, so a reset changes nothing for its data.
+        is_complete: bool,
         reset: Reset,
     }
 
@@ -300,6 +332,7 @@ mod tests {
             packets: VecDeque::new(),
             unsent: Vec::new(),
             max_len: 0,
+            is_complete: false,
             reset: Reset::default(),
         };
         (client, other_end)
@@ -317,15 +350,16 @@ mod tests {
 
     impl Client for TestClient {
         fn poll_fill_bufs<'a>(&'a mut self, cx: &mut Context<'_>, bufs: &mut [IoSlice<'a>]) -> Poll<io::Result<usize>> {
-            while self.packets.len() < bufs.len() && !self.reset.has_arrived() {
+            while self.packets.len() < bufs.len() {
                 let mut packet = [0; PACKET_LEN];
                 let mut data = ReadBuf::new(&mut packet);
                 match Pin::new(&mut self.stream).poll_read(cx, &mut data) {
                     Poll::Ready(result) => result?,
-                    Poll::Pending if self.packets.is_empty() => return Poll::Pending,
+                    Poll::Pending if self.packets.is_empty() && !self.reset.has_arrived() => return Poll::Pending,
                     Poll::Pending => break,
                 }
                 if data.filled().is_empty() {
+                    self.is_complete = true;
                     break;
                 }
                 self.packets.push_back(data.filled().to_vec());
@@ -335,6 +369,10 @@ mod tests {
                 *buf = IoSlice::new(packet);
             }
             Poll::Ready(Ok(count))
+        }
+
+        fn error(&self) -> Option<io::Error> {
+            (self.reset.has_arrived() && !self.is_complete).then(|| io::ErrorKind::ConnectionReset.into())
         }
 
         fn consume(&mut self, mut len: usize) {
@@ -469,18 +507,117 @@ mod tests {
             let Poll::Ready((upload, download)) = poll_once(relay).await else {
                 panic!("the relay should end");
             };
-            assert_eq!((upload.unwrap(), download.unwrap_err().kind()), (0, io::ErrorKind::BrokenPipe));
-            assert_eq!(other_server.read(&mut [0; 1]).await.unwrap(), 0);
+            assert_eq!(download.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            // The server only gets a normal end if there was one.
+            let mut byte = [0; 1];
+            let end = poll_once(std::pin::pin!(other_server.read(&mut byte))).await;
+            if is_half_closed {
+                assert_eq!(upload.unwrap(), 0);
+                assert!(matches!(end, Poll::Ready(Ok(0))), "{end:?}");
+            } else {
+                assert!(upload.is_err());
+                assert!(end.is_pending(), "{end:?}");
+            }
         }
     }
 
-    /// An error ends one direction. What is on the way in the other one still arrives.
+    /// Often, the last data of a client and its reset arrive together. The server gets this data first, even if it has no room for
+    /// all of it at once. It does not matter which direction goes first.
+    #[tokio::test(start_paused = true)]
+    async fn what_a_client_has_sent_before_its_reset_arrives() {
+        let data = some_data(5000, 7);
+        for (earlier_polls, is_complete) in [(0, false), (0, true), (1, false), (1, true)] {
+            let ((mut client, mut other_client), (mut server, mut other_server)) = (client(10_000), duplex(1000));
+            let reset = client.reset.clone();
+            let mut relay = std::pin::pin!(relay(&mut client, &mut server));
+            for _ in 0..earlier_polls {
+                assert!(poll_once(relay.as_mut()).await.is_pending());
+            }
+            other_client.write_all(&data).await.unwrap();
+            if is_complete {
+                other_client.shutdown().await.unwrap();
+            }
+            reset.arrive(false);
+            let mut received = vec![0; data.len()];
+            let receive = tokio::time::timeout(Duration::from_secs(1), other_server.read_exact(&mut received));
+            let ((upload, download), result) = tokio::join!(relay, receive);
+            result.expect("not everything arrives").unwrap();
+            assert!(received == data);
+            assert_eq!(download.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(upload.is_ok(), is_complete, "{upload:?}");
+            let end = poll_once(std::pin::pin!(other_server.read(&mut [0; 1]))).await;
+            assert_eq!(end.is_ready(), is_complete, "{end:?}");
+        }
+    }
+
+    /// The client gets everything that the server has sent before, but no normal end. And if it has nothing to send, that is no
+    /// reason to wait for it, because it may wait for the server.
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_of_the_server_ends_both_directions() {
+        /// It sends `data`, and is gone then.
+        struct Broken<'a>(&'a [u8]);
+
+        impl Server for Broken<'_> {}
+
+        impl AsyncRead for Broken<'_> {
+            fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+                if self.0.is_empty() {
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                }
+                let (now, later) = self.0.split_at(self.0.len().min(buf.remaining()));
+                buf.put_slice(now);
+                self.0 = later;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for Broken<'_> {
+            fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let data = some_data(100_000, 7);
+        for is_half_closed in [false, true] {
+            let (mut client, mut other_client) = client(200_000);
+            other_client.write_all(b"question").await.unwrap();
+            if is_half_closed {
+                other_client.shutdown().await.unwrap();
+            }
+            let mut server = Broken(&data);
+            // The clock only moves when nothing else can happen any more, so this is no limit for a slow computer.
+            let relay = tokio::time::timeout(Duration::from_secs(1), relay(&mut client, &mut server));
+            let (upload, download) = relay.await.expect("the relay should end");
+            assert_eq!(download.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+            match upload {
+                Ok(len) => assert!(is_half_closed && len == 8),
+                Err(err) => assert!(!is_half_closed && err.kind() == io::ErrorKind::ConnectionAborted),
+            }
+            let mut received = vec![0; data.len()];
+            other_client.read_exact(&mut received).await.unwrap();
+            assert!(received == data);
+            let mut byte = [0; 1];
+            assert!(poll_once(std::pin::pin!(other_client.read(&mut byte))).await.is_pending());
+        }
+    }
+
+    /// An error ends one direction. What is on the way in the other one still arrives. If the server has sent its end before, that is
+    /// the end of the data. But if the connection broke, there is only an end because nothing can arrive any more.
     #[tokio::test]
     async fn an_error_does_not_end_the_other_direction() {
         /// A connection that only takes `room` more bytes.
         struct Limited {
             stream: DuplexStream,
             room: usize,
+            error: io::ErrorKind,
         }
 
         impl Server for Limited {}
@@ -494,7 +631,7 @@ mod tests {
         impl AsyncWrite for Limited {
             fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
                 if self.room == 0 {
-                    return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                    return Poll::Ready(Err(self.error.into()));
                 }
                 let len = buf.len().min(self.room);
                 self.room -= len;
@@ -510,23 +647,38 @@ mod tests {
             }
         }
 
-        let ((mut client, mut other_client), (stream, mut other_server)) = (client(1000), duplex(1000));
-        let mut server = Limited { stream, room: 5 };
         let data = some_data(100_000, 7);
-        let send = async {
-            other_server.write_all(&data).await.unwrap();
-            other_server.shutdown().await.unwrap();
-        };
-        let receive = async {
-            other_client.write_all(b"question").await.unwrap();
-            let mut received = Vec::new();
-            other_client.read_to_end(&mut received).await.unwrap();
-            received
-        };
-        let (result, (), received) = tokio::join!(relay(&mut client, &mut server), send, receive);
-        assert!(received == data);
-        assert_eq!(result.0.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
-        assert_eq!(result.1.unwrap(), 100_000);
+        for error in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::HostUnreachable,
+        ] {
+            let ((mut client, mut other_client), (stream, mut other_server)) = (client(1000), duplex(1000));
+            let mut server = Limited { stream, room: 5, error };
+            let send = async {
+                other_server.write_all(&data).await.unwrap();
+                other_server.shutdown().await.unwrap();
+            };
+            let receive = async {
+                other_client.write_all(b"question").await.unwrap();
+                let mut received = vec![0; data.len()];
+                other_client.read_exact(&mut received).await.unwrap();
+                received
+            };
+            let ((upload, download), (), received) = tokio::join!(relay(&mut client, &mut server), send, receive);
+            assert!(received == data);
+            assert_eq!(upload.unwrap_err().kind(), error);
+            let mut byte = [0; 1];
+            let end = poll_once(std::pin::pin!(other_client.read(&mut byte))).await;
+            if error == io::ErrorKind::BrokenPipe {
+                assert_eq!(download.unwrap(), 100_000);
+                assert!(matches!(end, Poll::Ready(Ok(0))), "{end:?}");
+            } else {
+                assert_eq!(download.unwrap_err().kind(), error);
+                assert!(end.is_pending(), "{end:?}");
+            }
+        }
     }
 
     /// The signal would end a program that uses the library, unless it is in Rust, or ignores the signal for another reason.
@@ -589,7 +741,8 @@ mod tests {
         let (mut client, mut other_client) = client(1000);
         other_client.write_all(b"question").await.unwrap();
         let (upload, download) = relay(&mut client, &mut Full).await;
-        assert_eq!((upload.unwrap_err().kind(), download.unwrap()), (io::ErrorKind::WriteZero, 0));
+        assert_eq!(upload.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert_eq!(download.unwrap_err().kind(), io::ErrorKind::WriteZero);
     }
 
     /// If both sides send without a pause, both directions go on. The runtime only gives a task a limited time before others
@@ -606,6 +759,10 @@ mod tests {
                 ready!(std::pin::pin!(tokio::task::coop::consume_budget()).poll(cx));
                 bufs[0] = IoSlice::new(&[7; PACKET_LEN]);
                 Poll::Ready(Ok(1))
+            }
+
+            fn error(&self) -> Option<io::Error> {
+                None
             }
 
             fn consume(&mut self, _len: usize) {}

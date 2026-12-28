@@ -345,6 +345,16 @@ async fn connect_to_proxy(connector: &ProxyConnector, peer: SocketAddr) -> std::
     create_tcp_stream(connector, peer).await
 }
 
+/// Lets the connection to the proxy end with a reset once it is dropped.
+fn break_off(server: &ProxyStream) {
+    // For vsock, there is only the normal end.
+    #[cfg(all(target_os = "linux", feature = "vsock"))]
+    let tokio_util::either::Either::Left(server) = server else {
+        return;
+    };
+    _ = server.set_zero_linger();
+}
+
 /// Connects to the proxy over TCP.
 ///
 /// The sizes of the socket's buffers are up to the kernel. It adapts them to the connection, but not any more once they
@@ -1021,12 +1031,24 @@ async fn handle_tcp_session(
     let early = take_early_server_data(&proxy_handler).await?;
     // The handshake is over, but the connection can last for a long time.
     drop(proxy_handler);
-    if !early.is_empty() {
-        tcp_stack.write_all(&early).await?;
+    if !early.is_empty()
+        && let Err(err) = tcp_stack.write_all(&early).await
+    {
+        // The client is gone, but what it has sent before still has to arrive.
+        log::debug!("{session_info} has lost its client: {err}");
     }
 
     let res = relay::relay(&mut tcp_stack, &mut server).await;
     log::info!("Ending {session_info} with {res:?}");
+
+    // Without a normal end on one side, the other one must not take what it has got for complete.
+    let (upload, download) = res;
+    if upload.is_err() {
+        break_off(&server);
+    }
+    if download.is_err() {
+        tcp_stack.abort();
+    }
 
     Ok(())
 }
@@ -1603,6 +1625,10 @@ mod session_tests {
 
     const TCP: u8 = 6;
     const UDP: u8 = 17;
+    /// Flags of TCP.
+    const SYN: u8 = 2;
+    const RST: u8 = 4;
+    const ACK: u8 = 16;
 
     /// A device whose packets come from the test and go there.
     struct TestDevice {
@@ -1642,16 +1668,24 @@ mod session_tests {
 
     /// The first packet of a connection from `src` to port 443 of `dst`, or a datagram without data.
     fn first_packet(protocol: u8, src: &str, dst: &str) -> Vec<u8> {
-        let mut segment = vec![0; if protocol == TCP { 20 } else { 8 }];
-        segment[..4].copy_from_slice(&[0x9c, 0x40, 1, 187]);
-        let len = segment.len() as u8;
-        let checksum_at = if protocol == TCP {
-            segment[12..16].copy_from_slice(&[5 << 4, 2, 0xff, 0xff]);
-            16
+        if protocol == TCP {
+            segment(src, dst, [0, 0], SYN, &[])
         } else {
-            segment[5] = len;
-            6
-        };
+            packet(protocol, src, dst, &[0, 8, 0, 0], 6)
+        }
+    }
+
+    /// A later packet of this connection. `numbers` are its sequence number and what it acknowledges.
+    fn segment(src: &str, dst: &str, numbers: [u32; 2], flags: u8, data: &[u8]) -> Vec<u8> {
+        let numbers = numbers.map(u32::to_be_bytes).concat();
+        let content = [&numbers[..], &[5 << 4, flags, 0xff, 0xff, 0, 0, 0, 0], data].concat();
+        packet(TCP, src, dst, &content, 16)
+    }
+
+    /// `content` is what follows the ports. It has to have an even length.
+    fn packet(protocol: u8, src: &str, dst: &str, content: &[u8], checksum_at: usize) -> Vec<u8> {
+        let mut segment = [&[0x9c, 0x40, 1, 187], content].concat();
+        let len = segment.len() as u8;
         let octets = |address: &str| match address.parse().unwrap() {
             IpAddr::V4(address) => address.octets().to_vec(),
             IpAddr::V6(address) => address.octets().to_vec(),
@@ -1730,13 +1764,40 @@ mod session_tests {
     async fn a_connection_that_the_proxy_does_not_support_ends_alone() {
         let mut tunnel = Tunnel::start("socks4").await;
         tunnel.to_stack.send(first_packet(TCP, "fd00::2", "2001:db8::1")).unwrap();
-        tunnel.from_stack.recv().await.expect("the tunnel has ended");
+        // Behind the IPv6 header, and the flags of TCP.
+        while tunnel.from_stack.recv().await.expect("the tunnel has ended")[40 + 13] & 4 == 0 {}
 
         tunnel.to_stack.send(first_packet(TCP, "10.0.0.2", "192.0.2.1")).unwrap();
         let (mut proxy, _) = tunnel.proxy.accept().await.unwrap();
         let mut request = [0; 8];
         proxy.read_exact(&mut request).await.unwrap();
         assert_eq!(request, [4, 1, 1, 187, 192, 0, 2, 1]);
+        tunnel.stop().await;
+    }
+
+    /// The client has sent something and is gone before the proxy has answered. And right with its answer, the proxy sends data for the
+    /// client. This cannot arrive any more, but what the client has sent does.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_can_be_gone_before_the_proxy_has_answered() {
+        let mut tunnel = Tunnel::start("socks4").await;
+        let (src, dst) = ("10.0.0.2", "192.0.2.1");
+        tunnel.to_stack.send(first_packet(TCP, src, dst)).unwrap();
+        let (mut proxy, _) = tunnel.proxy.accept().await.unwrap();
+        proxy.read_exact(&mut [0; 9]).await.unwrap();
+        let answer = tunnel.from_stack.recv().await.unwrap();
+        let ack = u32::from_be_bytes(answer[24..28].try_into().unwrap()) + 1;
+        tunnel.to_stack.send(segment(src, dst, [1, ack], ACK, b"question")).unwrap();
+        tunnel.to_stack.send(segment(src, dst, [9, ack], RST, b"")).unwrap();
+        // The clock only moves when nothing else is left to do.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        proxy.write_all(b"\0\x5a\0\0\0\0\0\0welcome").await.unwrap();
+        let mut received = Vec::new();
+        let error = proxy.read_to_end(&mut received).await.unwrap_err();
+        assert_eq!(
+            (&received[..], error.kind()),
+            (&b"question"[..], std::io::ErrorKind::ConnectionReset)
+        );
         tunnel.stop().await;
     }
 
