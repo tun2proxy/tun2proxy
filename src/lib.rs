@@ -359,7 +359,7 @@ async fn create_udp_stream(connector: &ProxyConnector, peer: SocketAddr) -> std:
 /// * `args` - The arguments to use
 /// * `shutdown_token` - The token to exit the server
 /// # Returns
-/// * The number of sessions while exiting
+/// * The number of sessions while exiting, or `max_sessions` if one more was too many and that is fatal
 pub async fn run<D>(device: D, mtu: u16, args: Args, shutdown_token: CancellationToken) -> crate::Result<usize>
 where
     D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -488,6 +488,7 @@ where
     let mut session_tasks = tokio::task::JoinSet::new();
     let tcp_timeout = Duration::from_secs(args.tcp_timeout);
     let udp_timeout = Duration::from_secs(args.udp_timeout);
+    let mut is_full = false;
     use std::sync::atomic::Ordering::Relaxed;
 
     let result: std::io::Result<()> = 'run: loop {
@@ -514,6 +515,7 @@ where
                 if task_count.load(Relaxed) >= max_sessions {
                     if args.exit_on_fatal_error {
                         log::info!("Too many sessions that over {max_sessions}, exiting...");
+                        is_full = true;
                         break 'run Ok(());
                     }
                     log::warn!("Too many sessions that over {max_sessions}, dropping new session");
@@ -547,6 +549,7 @@ where
                 if task_count.load(Relaxed) >= max_sessions {
                     if args.exit_on_fatal_error {
                         log::info!("Too many sessions that over {max_sessions}, exiting...");
+                        is_full = true;
                         break 'run Ok(());
                     }
                     log::warn!("Too many sessions that over {max_sessions}, dropping new session");
@@ -667,6 +670,10 @@ where
     while session_tasks.join_next().await.is_some() {}
 
     result?;
+    if is_full {
+        // None of them is left by now, but whoever has started this has to know why it ends.
+        return Ok(args.max_sessions);
+    }
     Ok(task_count.load(Relaxed))
 }
 
@@ -1606,9 +1613,12 @@ mod session_tests {
 
     impl Tunnel {
         async fn start(proxy_type: &str) -> Self {
+            Self::start_with(proxy_type, Args::default()).await
+        }
+
+        async fn start_with(proxy_type: &str, mut args: Args) -> Self {
             let proxy = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let url = format!("{proxy_type}://{}", proxy.local_addr().unwrap());
-            let mut args = Args::default();
             args.proxy(ProxyParameters::try_from(url.as_str()).unwrap());
             let ((to_stack, from_test), (to_test, from_stack)) = (unbounded_channel(), unbounded_channel());
             let device = TestDevice {
@@ -1629,6 +1639,23 @@ mod session_tests {
         async fn stop(self) {
             self.shutdown_token.cancel();
             assert_eq!(self.task.await.unwrap().unwrap(), 0, "sessions are left");
+        }
+    }
+
+    /// Then the program ends with an error, so that a service manager starts it again.
+    #[tokio::test]
+    async fn too_many_sessions_are_the_reason_for_the_end() {
+        for protocol in [TCP, UDP] {
+            let args = Args {
+                max_sessions: 2,
+                exit_on_fatal_error: true,
+                ..Args::default()
+            };
+            let tunnel = Tunnel::start_with("socks5", args).await;
+            for source in ["10.0.0.2", "10.0.0.3", "10.0.0.4"] {
+                tunnel.to_stack.send(first_packet(protocol, source, "192.0.2.1")).unwrap();
+            }
+            assert_eq!(tunnel.task.await.unwrap().unwrap(), 2);
         }
     }
 
