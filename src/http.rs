@@ -470,6 +470,7 @@ impl HttpManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::random::for_many_inputs_async;
 
     /// Regression test for the Basic-auth encoding fix.
     ///
@@ -541,5 +542,57 @@ mod tests {
 
         assert!(connection.connection_established());
         assert_eq!(connection.peek_data(OutgoingDirection::ToClient).buffer, b"banner");
+    }
+
+    /// A proxy that first asks for a password, in any way that the handler supports. The answers may be cut or damaged anywhere.
+    #[test]
+    fn any_answer_of_a_proxy_is_handled() {
+        for_many_inputs_async(async |numbers| {
+            let info = SessionInfo::new(
+                "127.0.0.1:12345".parse().unwrap(),
+                "192.0.2.1:443".parse().unwrap(),
+                IpProtocol::Tcp,
+            );
+            let credentials = Some(UserKey::new("user", "password"));
+            let mut connection = HttpConnection::new(
+                "127.0.0.1:3128".parse().unwrap(),
+                info,
+                None,
+                credentials,
+                Arc::new(Mutex::new(None)),
+            )
+            .await
+            .unwrap();
+            let body_len = numbers.up_to(300);
+            let challenge = format!(
+                "HTTP/1.1 407 Who are you?\r\nProxy-Authenticate: Digest realm=\"x\", nonce=\"y\", qop=\"auth\"\r\n\
+                 Content-Length: {body_len}\r\n\r\n{}",
+                "b".repeat(body_len)
+            );
+            let mut answers = Vec::new();
+            if numbers.one_in(2) {
+                answers.extend_from_slice(challenge.as_bytes());
+            }
+            answers.extend_from_slice(b"HTTP/1.1 200 OK\r\nVia: 1.1 proxy\r\n\r\nbanner");
+            let is_whole = !numbers.one_in(2);
+            if !is_whole {
+                numbers.damage(&mut answers);
+            }
+            for piece in numbers.pieces(&answers) {
+                let event = IncomingDataEvent {
+                    direction: IncomingDirection::FromServer,
+                    buffer: piece,
+                };
+                if let Err(err) = connection.push_data(event).await {
+                    assert!(!is_whole, "{err}");
+                    return;
+                }
+            }
+            if is_whole {
+                assert!(connection.connection_established());
+                connection.process_pending().await.unwrap();
+                assert_eq!(connection.peek_data(OutgoingDirection::ToClient).buffer, b"banner");
+            }
+        });
     }
 }

@@ -240,15 +240,17 @@ fn adapt_dns_answer(answer: &[u8], dns: DnsAnswers, max_len: usize) -> crate::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::random::{Numbers, for_many_inputs};
     use hickory_proto::{
         op::{Message, MessageType, OpCode, Query},
         rr::{
             Name, RData, Record, RecordType,
-            rdata::{A, AAAA, TXT},
+            rdata::{A, AAAA, NULL, TXT},
         },
     };
+    use socks5_impl::{Address, StreamOperation, protocol::UdpHeader};
     use std::{
-        net::{Ipv4Addr, Ipv6Addr},
+        net::{Ipv4Addr, Ipv6Addr, SocketAddr},
         sync::{Arc, Mutex},
         time::Duration,
     };
@@ -576,5 +578,89 @@ mod tests {
             // Only who has to look into an answer notices that it is none.
             assert_eq!(received.len(), if ipv6_enabled { 5 } else { 4 });
         }
+    }
+
+    fn any_address(numbers: &mut Numbers) -> Address {
+        let port = numbers.up_to(65535) as u16;
+        match numbers.up_to(2) {
+            0 => SocketAddr::from((<[u8; 4]>::try_from(numbers.bytes(4)).unwrap(), port)).into(),
+            1 => SocketAddr::from((<[u8; 16]>::try_from(numbers.bytes(16)).unwrap(), port)).into(),
+            _ => Address::DomainAddress("x".repeat(numbers.up_to(255)).into(), port),
+        }
+    }
+
+    /// The header comes off exactly where another implementation sees its end, whatever has happened to it.
+    #[test]
+    fn any_header_of_a_proxy_comes_off() {
+        for_many_inputs(|numbers| {
+            let (address, len) = (any_address(numbers), numbers.pick(&[0, 1, 40, 1500]));
+            let data = numbers.bytes(len);
+            let mut datagram = Vec::new();
+            UdpHeader::new(0, address).write_to_stream(&mut datagram).unwrap();
+            let header_len = datagram.len();
+            datagram.extend_from_slice(&data);
+            assert_eq!(without_socks5_header(&datagram), Some(&data[..]));
+            assert_eq!(without_socks5_header(&datagram[..numbers.up_to(header_len - 1)]), None);
+
+            numbers.damage(&mut datagram);
+            let mut rest = &datagram[..];
+            let is_domain = datagram.get(3) == Some(&3);
+            match UdpHeader::retrieve_from_stream(&mut rest) {
+                Ok(header) => assert_eq!(without_socks5_header(&datagram), (header.frag == 0).then_some(rest)),
+                // It is stricter with bytes that do not matter here.
+                Err(_) if is_domain || !datagram.starts_with(&[0, 0]) => _ = without_socks5_header(&datagram),
+                Err(_) => assert_eq!(without_socks5_header(&datagram), None),
+            }
+        });
+    }
+
+    /// Whatever a server answers, the client gets nothing that is too large, or that it has to do without.
+    #[test]
+    fn any_dns_answer_suits_the_client() {
+        for_many_inputs(|numbers| {
+            let mut records = Vec::new();
+            for _ in 0..numbers.pick(&[0, 1, 3, 40]) {
+                let len = numbers.up_to(255);
+                records.push(match numbers.up_to(3) {
+                    0 => RData::A(A(Ipv4Addr::LOCALHOST)),
+                    1 => RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                    2 => RData::TXT(TXT::try_from("x".repeat(len)).unwrap()),
+                    _ => RData::Unknown {
+                        code: RecordType::Unknown(65280),
+                        rdata: NULL::with(numbers.bytes(len + 1)),
+                    },
+                });
+            }
+            let mut answer = dns_answer(records);
+            let is_whole = !numbers.one_in(2);
+            if !is_whole {
+                numbers.damage(&mut answer);
+            }
+            let ipv6_enabled = numbers.one_in(2);
+            let max_len = numbers.pick(&[508, 1232, 1472, 65507]);
+            let adapted = match adapt_dns_answer(&answer, DnsAnswers { ipv6_enabled }, max_len) {
+                Ok(adapted) => adapted,
+                Err(err) => {
+                    assert!(!is_whole, "{err}");
+                    return;
+                }
+            };
+            if let Cow::Borrowed(same) = adapted {
+                assert_eq!(same, answer);
+            }
+            let Ok(original) = dns::parse_data_to_dns_message(&answer, false) else {
+                assert!(ipv6_enabled && adapted == answer);
+                return;
+            };
+            let message = dns::parse_data_to_dns_message(&adapted, false).unwrap();
+            assert_eq!(message.metadata.id, original.metadata.id);
+            assert_eq!(message.queries, original.queries);
+            let is_wanted = |record: &&Record| ipv6_enabled || !matches!(record.data, RData::AAAA(_));
+            let is_shortened = message.metadata.truncation && message.answers.is_empty();
+            assert!(is_shortened || message.answers.iter().eq(original.answers.iter().filter(is_wanted)));
+            if is_whole {
+                assert!(adapted.len() <= max_len && (!is_shortened || answer.len() > max_len));
+            }
+        });
     }
 }

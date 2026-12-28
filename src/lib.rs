@@ -67,6 +67,8 @@ mod general_api;
 mod http;
 mod no_proxy;
 mod proxy_handler;
+#[cfg(test)]
+mod random;
 mod relay;
 mod session_info;
 pub mod socket_transfer;
@@ -1514,6 +1516,44 @@ mod dns_tcp_response_tests {
         assert_eq!(a_response.answers.len(), 1);
         let aaaa_response = dns::parse_data_to_dns_message(&responses[1], false).unwrap();
         assert!(aaaa_response.answers.is_empty());
+    }
+
+    /// However the connection cuts them, the same answers come out, and what is left is the start of the next one.
+    #[test]
+    fn dns_tcp_responses_do_not_depend_on_how_they_arrive() {
+        random::for_many_inputs(|numbers| {
+            let frames: Vec<_> = (0..numbers.up_to(4))
+                .map(|index| response_frame(&format!("host{index}.example."), numbers.pick(&[RecordType::A, RecordType::AAAA])))
+                .collect();
+            let next = response_frame("next.example.", RecordType::A);
+            let start = &next[..numbers.up_to(next.len() - 1)];
+            let mut pending = Vec::new();
+            let mut responses = Vec::new();
+            for piece in numbers.pieces(&[&frames.concat(), start].concat()) {
+                responses.append(&mut decode_dns_tcp_responses(&mut pending, piece, true).unwrap());
+            }
+            assert_eq!(pending, start);
+            assert_eq!(responses, frames.iter().map(|frame| &frame[2..]).collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
+    fn dns_tcp_responses_can_be_damaged() {
+        random::for_many_inputs(|numbers| {
+            let mut data = response_frame("example.org.", RecordType::AAAA).repeat(3);
+            numbers.damage(&mut data);
+            let mut pending = Vec::new();
+            for piece in numbers.pieces(&data) {
+                let Ok(responses) = decode_dns_tcp_responses(&mut pending, piece, false) else {
+                    break;
+                };
+                for response in responses {
+                    let message = dns::parse_data_to_dns_message(&response, false).unwrap();
+                    assert!(message.answers.iter().all(|answer| !matches!(answer.data, RData::AAAA(_))));
+                }
+                assert!(pending.len() < 2 || pending.len() < 2 + usize::from(u16::from_be_bytes([pending[0], pending[1]])));
+            }
+        });
     }
 
     #[test]

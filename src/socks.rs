@@ -433,6 +433,7 @@ impl SocksProxyManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::random::{for_many_inputs, for_many_inputs_async};
     use crate::session_info::IpProtocol;
 
     fn socks5_handler() -> SocksProxyImpl {
@@ -566,5 +567,106 @@ mod tests {
         assert_eq!(take_output(&mut handler), CONNECT);
         push_server_data(&mut handler, SUCCESS).await;
         assert!(handler.connection_established());
+    }
+
+    /// However the answers of the server arrive, everything behind them reaches the client.
+    #[test]
+    fn a_handshake_does_not_depend_on_how_it_arrives() {
+        for_many_inputs_async(async |numbers| {
+            let (has_credentials, is_pipelined) = (numbers.one_in(2), numbers.one_in(2));
+            let credentials = has_credentials.then(|| UserKey::new("user", "password"));
+            let command = numbers.pick(&[Command::Connect, Command::UdpAssociate]);
+            let port = numbers.up_to(65535) as u16;
+            let bound = numbers.pick(&[
+                SocketAddr::from(([192, 0, 2, 7], port)).into(),
+                SocketAddr::from(([7; 16], port)).into(),
+                Address::DomainAddress("192.0.2.7".into(), port),
+            ]);
+            let mut address = Vec::new();
+            bound.write_to_stream(&mut address).unwrap();
+            let banner_len = numbers.up_to(100);
+            let banner = numbers.bytes(banner_len);
+            let mut answers = if has_credentials {
+                vec![vec![5, 2], vec![1, 0]]
+            } else {
+                vec![vec![5, 0]]
+            };
+            answers.push([&[5, 0, 0], &address[..], &banner].concat());
+            // Without pipelining, a server does not answer anything before it is asked for it.
+            if is_pipelined {
+                answers = vec![answers.concat()];
+            }
+
+            let mut handler = handler(credentials, command, is_pipelined);
+            for answer in answers {
+                for piece in numbers.pieces(&answer) {
+                    push_server_data(&mut handler, piece).await;
+                }
+            }
+            assert!(handler.connection_established());
+            handler.process_pending().await.unwrap();
+            assert_eq!(handler.client_outbuf, banner);
+            let address = SocketAddr::try_from(&bound).unwrap();
+            assert_eq!(handler.get_udp_associate(), (command == Command::UdpAssociate).then_some(address));
+        });
+    }
+
+    /// A server can answer anything. Then either the connection fails, or the handler waits for more, or it was still an answer.
+    #[test]
+    fn the_answers_of_a_server_can_be_damaged() {
+        for_many_inputs_async(async |numbers| {
+            let credentials = numbers.one_in(2).then(|| UserKey::new("user", "password"));
+            let command = numbers.pick(&[Command::Connect, Command::UdpAssociate]);
+            let login: &[u8] = if credentials.is_some() { &[5, 2, 1, 0] } else { &[5, 0] };
+            let mut answers = [login, SUCCESS].concat();
+            numbers.damage(&mut answers);
+            let mut handler = handler(credentials, command, numbers.one_in(2));
+            let mut has_failed = false;
+            for piece in numbers.pieces(&answers) {
+                let event = IncomingDataEvent {
+                    direction: IncomingDirection::FromServer,
+                    buffer: piece,
+                };
+                has_failed = handler.push_data(event).await.is_err();
+                if has_failed {
+                    break;
+                }
+            }
+            assert!(!(has_failed && handler.connection_established()));
+            // Nothing that belongs to the handshake may be taken for data of the destination.
+            assert!(handler.connection_established() || handler.client_outbuf.is_empty());
+        });
+    }
+
+    /// Whatever a client asks for goes to the server in full, in one form that every server can read.
+    #[test]
+    fn any_request_arrives_at_the_server() {
+        for_many_inputs(|numbers| {
+            let name_len = 1 + numbers.up_to(254);
+            let name = numbers.one_in(2).then(|| "x".repeat(name_len));
+            let (user_len, password_len) = (1 + numbers.up_to(254), 1 + numbers.up_to(254));
+            let (user, password) = ("u".repeat(user_len), "p".repeat(password_len));
+            let dst = SocketAddr::from((<[u8; 16]>::try_from(numbers.bytes(16)).unwrap(), numbers.up_to(65535) as u16));
+            let mut handler = SocksProxyImpl::new(
+                "127.0.0.1:1080".parse().unwrap(),
+                SessionInfo::new("[::1]:12345".parse().unwrap(), dst, IpProtocol::Tcp),
+                name.clone(),
+                Some(UserKey::new(&user, &password)),
+                Version::V5,
+                Command::Connect,
+                true,
+            )
+            .unwrap();
+            let output = take_output(&mut handler);
+            let mut output = &output[..];
+            let greeting = handshake::Request::retrieve_from_stream(&mut output).unwrap();
+            assert!(greeting.evaluate_method(AuthMethod::UserPass) && greeting.len() == 3);
+            let login = password_method::Request::retrieve_from_stream(&mut output).unwrap();
+            assert_eq!((login.user_key.username, login.user_key.password), (user, password));
+            let request = protocol::Request::retrieve_from_stream(&mut output).unwrap();
+            let address = name.map_or(Address::from(dst), |name| Address::DomainAddress(name.into(), dst.port()));
+            assert_eq!((request.command, request.address), (Command::Connect, address));
+            assert!(output.is_empty());
+        });
     }
 }
