@@ -10,7 +10,8 @@ fn main() -> Result<(), BoxError> {
         let stderr = std::fs::File::create("/tmp/tun2proxy.err")?;
         let daemonize = daemonize::Daemonize::new()
             .working_directory("/tmp")
-            .umask(0o777)
+            // Everybody has to be able to read the /etc/resolv.conf of `--setup`.
+            .umask(0o022)
             .stdout(stdout)
             .stderr(stderr)
             .privileged_action(|| "Executed before drop privileges");
