@@ -7,7 +7,7 @@ use std::os::raw::{c_char, c_int, c_ushort};
 /// - cli_args: The command line arguments,
 ///   e.g. `tun2proxy-bin --setup --proxy socks5://127.0.0.1:1080 --bypass 98.76.54.0/24 --dns over-tcp --verbosity trace`
 /// - tun_mtu: The MTU of the TUN device, e.g. 1500
-/// - packet_information: Whether exists packet information in packet from TUN device
+/// - packet_information: Packet-header mode for Apple platforms. Linux always uses IFF_NO_PI.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tun2proxy_run_with_cli_args(cli_args: *const c_char, tun_mtu: c_ushort, packet_information: bool) -> c_int {
     let Ok(cli_args) = unsafe { std::ffi::CStr::from_ptr(cli_args) }.to_str() else {
@@ -225,9 +225,12 @@ pub async fn general_run_async(
 
     #[cfg(target_os = "linux")]
     tun_config.platform_config(|cfg| {
-        // This header contains the IP version, which the tun crate cannot determine for Ethernet frames.
+        // Linux's /dev/net/tun interface can optionally prepend a 4-byte PI header.
+        // tun2proxy accepts raw IP/Ethernet packets only, so always request IFF_NO_PI.
+        // This is especially important for --tun-fd: the descriptor must be opened
+        // with IFF_NO_PI by its owner before it is passed to tun2proxy.
         #[allow(deprecated)]
-        cfg.packet_information(!args.tap);
+        cfg.packet_information(false);
         cfg.ensure_root_privileges(args.setup);
     });
 

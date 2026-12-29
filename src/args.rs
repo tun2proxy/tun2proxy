@@ -67,7 +67,9 @@ pub struct Args {
     #[serde(default)]
     pub dhcp: bool,
 
-    /// File descriptor of the tun interface
+    /// File descriptor of the tun/tap interface.
+    /// On Linux, the descriptor must have been opened with IFF_NO_PI.
+    /// tun2proxy does not inspect or change that kernel setting for a raw FD.
     #[cfg(unix)]
     #[arg(long, value_name = "fd", conflicts_with = "tun")]
     #[serde(skip_serializing_if = "Option::is_none")]

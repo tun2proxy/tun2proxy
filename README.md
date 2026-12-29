@@ -263,7 +263,8 @@ Options:
                                            of a bridge. A device passed by --tun-fd must have been opened with IFF_NO_PI
       --dhcp                               Run a DHCP server on the TAP device, which assigns IPv4 addresses to the connected hosts
                                            and makes them use tun2proxy as their gateway and DNS server (requires --tap)
-      --tun-fd <fd>                        File descriptor of the tun interface
+      --tun-fd <fd>                        File descriptor of the tun/tap interface. On Linux, the descriptor must have been opened
+                                           with IFF_NO_PI. tun2proxy does not inspect or change that kernel setting for a raw FD
       --close-fd-on-drop <BOOL>            Close the received file descriptor on drop (requires --tun-fd) [possible values: true,
                                            false]
       --unshare                            Create a tun interface in a newly created unprivileged namespace while maintaining proxy
