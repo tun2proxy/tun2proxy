@@ -104,6 +104,9 @@ services:
     networks: [frontend]
     # Required for creating the TUN device and changing routes and /etc/resolv.conf.
     privileged: true
+    # Required for loading the kernel module for vsock connections within the same machine.
+    volumes:
+      - /lib/modules:/lib/modules:ro
     environment:
       SOCKS4_PROXY: socks4://172.29.81.40:1080
       SOCKS5_PROXY: socks5://172.29.81.20:1080

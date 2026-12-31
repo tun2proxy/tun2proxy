@@ -6,7 +6,7 @@ RUN cargo build --release --bin tun2proxy-bin
 
 FROM debian:stable-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-requests iproute2 udhcpc \
+    && apt-get install -y --no-install-recommends python3 python3-requests iproute2 udhcpc kmod socat \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /worker/target/release/tun2proxy-bin /usr/bin/tun2proxy-bin
 COPY tests/tests.py /tests/tests.py

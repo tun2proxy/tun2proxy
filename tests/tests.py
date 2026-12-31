@@ -5,6 +5,7 @@ SOCKS4, SOCKS5 and HTTP proxies, a DNS server and a web server that is only reac
 the proxies. Each test starts tun2proxy, usually with `--setup`, which reconfigures the
 container's routes and DNS, and fetches a page from the web server.
 """
+import contextlib
 import glob
 import itertools
 import os
@@ -15,6 +16,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import call, patch
+from urllib.parse import urlsplit
 
 import requests
 
@@ -79,6 +81,17 @@ def run_script(script, *prefix):
     """
     return subprocess.run([*prefix, 'sh', '-ec', script], check=True, stdout=subprocess.PIPE, text=True, timeout=30,
                           cwd=os.path.dirname(os.path.abspath(__file__))).stdout
+
+
+@contextlib.contextmanager
+def network_namespace(name):
+    """Enter a network namespace, which processes started in the meantime inherit, and leave it again."""
+    with open('/proc/thread-self/ns/net') as previous, open('/run/netns/%s' % name) as entered:
+        os.setns(entered, os.CLONE_NEWNET)
+        try:
+            yield
+        finally:
+            os.setns(previous, os.CLONE_NEWNET)
 
 
 def stop(proc):
@@ -184,6 +197,26 @@ class Tun2ProxyTest(unittest.TestCase):
         ''', 'nsenter', '--net=/run/netns/host', 'unshare', '--mount')
         self.assertEqual(body.strip(), EXPECTED_BODY)
 
+    def test_vsock(self):
+        """A machine without a network interface can reach the proxy over vsock.
+
+        The machine is a network namespace that has no interface but the TUN device. As vsock
+        connections can cross network namespaces, socat can play the role of its host: outside of
+        the namespace, it listens on vsock and forwards the connections to the proxy.
+        """
+        # Connections to CID 1, the local machine, need this module. The kernel does not load it
+        # on demand if another vsock module is already loaded.
+        run_script('modprobe vsock_loopback')
+        self.addCleanup(run_script, 'ip netns del guest')
+        run_script('ip netns add guest')
+        for port, proxy_var in enumerate(PROXY_VARS, start=1080):
+            proxy = urlsplit(os.environ[proxy_var]).netloc
+            socat = subprocess.Popen(['socat', 'VSOCK-LISTEN:%d,fork' % port, 'TCP:%s' % proxy])
+            self.addCleanup(stop, socat)
+            for dns in DNS_OPTIONS:
+                with self.subTest(proxy_var=proxy_var, dns=dns), network_namespace('guest'):
+                    self._test(4, dns, proxy_var, '--proxy-vsock', '1:%d' % port)
+
     def test_generated_test_names_match_invoked_configuration(self):
         Tun2ProxyTest.add_tests()
         cases = list(test_cases())
@@ -239,6 +272,12 @@ class OutcomeRecordingResult(unittest.TextTestResult):
     def addError(self, test, err):
         super().addError(test, err)
         self.outcomes.append((test, False))
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        # A test with a failed subtest is not reported by any of the above methods.
+        if err is not None:
+            self.outcomes.append((subtest, False))
 
 
 def write_step_summary(path, outcomes):
