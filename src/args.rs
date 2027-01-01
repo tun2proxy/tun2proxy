@@ -1,5 +1,5 @@
 use crate::Result;
-use socks5_impl::ProxyParameters;
+use socks5_impl::{ProxyParameters, ProxyType};
 use std::net::IpAddr;
 use std::str::FromStr;
 use tproxy_config::IpCidr;
@@ -26,7 +26,7 @@ pub struct Args {
     /// where proto is one of socks4, socks5, http.
     /// Username and password are encoded in percent encoding. For example:
     /// socks5://myname:pass%40word@127.0.0.1:1080
-    #[arg(short, long, value_parser = |s: &str| ProxyParameters::try_from(s), value_name = "URL")]
+    #[arg(short, long, value_parser = parse_proxy, value_name = "URL")]
     pub proxy: ProxyParameters,
 
     /// Name of the tun interface, such as tun0, utun4, etc.
@@ -244,6 +244,15 @@ pub struct Args {
     /// Verbosity level, possible values [off, error, warn, info, debug, trace]
     #[arg(short, long, value_name = "level", default_value = "info")]
     pub verbosity: log::LevelFilter,
+}
+
+fn parse_proxy(url: &str) -> Result<ProxyParameters> {
+    let proxy = ProxyParameters::try_from(url).map_err(|err| err.to_string())?;
+    if proxy.proxy_type == ProxyType::Mixed {
+        // The crate has this type for servers that understand several protocols. A client has to choose one of them.
+        return Err("`mixed` is no protocol. Use one that the proxy understands instead: socks4, socks5 or http".into());
+    }
+    Ok(proxy)
 }
 
 fn validate_tun(p: &str) -> Result<String> {
@@ -512,5 +521,24 @@ mod vsock_tests {
     fn refuses_unshare_with_a_proxy_over_vsock() {
         let arguments = PROXY.iter().copied().chain(["--proxy-vsock", "2:3128", "--unshare"]);
         assert!(Args::try_parse_from(arguments).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_proxies_that_tun2proxy_can_talk_to_are_accepted() {
+        for (url, expected) in [
+            ("socks4://127.0.0.1:1080", Some(ProxyType::Socks4)),
+            ("socks5://127.0.0.1:1080", Some(ProxyType::Socks5)),
+            ("http://127.0.0.1:8080", Some(ProxyType::Http)),
+            ("none", Some(ProxyType::None)),
+            ("mixed://127.0.0.1:1080", None),
+        ] {
+            let args = <Args as clap::Parser>::try_parse_from(["tun2proxy", "--proxy", url]);
+            assert_eq!(args.ok().map(|args| args.proxy.proxy_type), expected, "{url}");
+        }
     }
 }

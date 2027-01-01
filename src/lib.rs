@@ -580,12 +580,13 @@ impl Service {
         };
 
         use socks5_impl::protocol::Version::{V4, V5};
+        let server_addr = || server_addr.ok_or("The proxy has no address");
         let mgr: Arc<dyn ProxyHandlerManager> = match args.proxy.proxy_type {
-            ProxyType::Socks5 => Arc::new(SocksProxyManager::new(server_addr.unwrap(), V5, key).pipelined(args.socks5_pipeline)),
-            ProxyType::Socks4 => Arc::new(SocksProxyManager::new(server_addr.unwrap(), V4, key)),
-            ProxyType::Http => Arc::new(HttpManager::new(server_addr.unwrap(), key)),
+            ProxyType::Socks5 => Arc::new(SocksProxyManager::new(server_addr()?, V5, key).pipelined(args.socks5_pipeline)),
+            ProxyType::Socks4 => Arc::new(SocksProxyManager::new(server_addr()?, V4, key)),
+            ProxyType::Http => Arc::new(HttpManager::new(server_addr()?, key)),
             ProxyType::None => Arc::new(NoProxyManager::new()),
-            ProxyType::Mixed => unreachable!("Mixed proxy type should not be used here"),
+            ProxyType::Mixed => return Err("Proxies of the type `mixed` are not supported".into()),
         };
 
         #[cfg(feature = "udpgw")]
@@ -1796,6 +1797,23 @@ mod session_tests {
                 tunnel.to_stack.send(first_packet(protocol, source, "192.0.2.1")).unwrap();
             }
             assert_eq!(tunnel.task.await.unwrap().unwrap(), 2);
+        }
+    }
+
+    /// A caller of the library can ask for it. That is no reason to panic.
+    #[tokio::test]
+    async fn a_proxy_that_cannot_be_used_is_an_error() {
+        for proxy in [
+            ProxyParameters::new(ProxyType::Mixed, Some("127.0.0.1:1080".parse().unwrap()), None),
+            ProxyParameters::new(ProxyType::Socks5, None, None),
+        ] {
+            let ((_to_stack, from_test), (to_test, _from_stack)) = (unbounded_channel(), unbounded_channel());
+            let device = TestDevice {
+                to_stack: from_test,
+                from_stack: to_test,
+            };
+            let args = Args { proxy, ..Args::default() };
+            assert!(run(device, 1500, args, CancellationToken::new()).await.is_err());
         }
     }
 
