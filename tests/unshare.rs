@@ -6,6 +6,14 @@
 
 #![cfg(all(target_os = "linux", feature = "unshare"))]
 
+use nix::{
+    errno::Errno,
+    sys::{
+        signal::{Signal, kill},
+        wait::{WaitPidFlag, waitpid},
+    },
+    unistd::Pid,
+};
 use std::{
     ffi::OsString,
     io::Read,
@@ -173,5 +181,27 @@ fn programs_can_talk_to_each_other() {
         // The kernel only has an entry for this address while the device is on.
         let entries = output_behind_the_tunnel("grep 127.0.0.1 /proc/net/fib_trie");
         assert!(entries.contains("127.0.0.1"), "{entries}");
+    });
+}
+
+/// Nobody has to know which processes there are, and no part of a chain goes on without the others.
+#[test]
+fn nothing_is_left_after_a_signal_to_the_first_process() {
+    sandbox("nothing_is_left_after_a_signal_to_the_first_process", || {
+        let started = format!("{SPACE}/started");
+        let command = format!("touch {started}; exec sleep 1000");
+        for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGKILL] {
+            let mut tunnel = tun2proxy(&["--setup", "--proxy", "socks5://127.0.0.1:1", "--", "sh", "-c", &command]);
+            wait_for("the command", || std::fs::remove_file(&started).ok());
+            kill(Pid::from_raw(tunnel.id() as i32), signal).unwrap();
+            let status = wait_for("the end", || tunnel.try_wait().unwrap());
+            let is_killed = signal == Signal::SIGKILL;
+            assert!(is_killed || status.success(), "{signal}: {status}");
+            // This process is the first one of its namespace, so all that lose their parent become its children.
+            wait_for("the end of the other processes", || {
+                let result = waitpid(None, Some(WaitPidFlag::WNOHANG));
+                (result == Err(Errno::ECHILD)).then_some(())
+            });
+        }
     });
 }

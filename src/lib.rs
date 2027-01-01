@@ -82,7 +82,8 @@ mod udp_socket;
 #[cfg(feature = "udpgw")]
 pub mod udpgw;
 #[cfg(all(target_os = "linux", feature = "unshare"))]
-mod unshare;
+#[doc(hidden)]
+pub mod unshare;
 mod virtual_dns;
 #[doc(hidden)]
 pub mod win_svc;

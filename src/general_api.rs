@@ -372,10 +372,9 @@ pub async fn general_run_async(
     {
         let mut admin_command_args = args.admin_command.iter();
         if let Some(command) = admin_command_args.next() {
-            let child = tokio::process::Command::new(command)
-                .args(admin_command_args)
-                .kill_on_drop(true)
-                .spawn();
+            let mut command = tokio::process::Command::new(command);
+            command.args(admin_command_args).kill_on_drop(true);
+            let child = crate::unshare::end_with_this_process(&mut command, nix::sys::signal::Signal::SIGKILL).spawn();
 
             match child {
                 Err(err) => {
