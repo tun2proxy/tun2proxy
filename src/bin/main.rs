@@ -80,8 +80,14 @@ async fn main_async(args: Args) -> Result<(), BoxError> {
         async move {
             #[cfg(all(target_os = "linux", feature = "unshare"))]
             if args.unshare && args.socket_transfer_fd.is_none() {
-                if let Err(err) = namespace_proxy_main(args, shutdown_token).await {
+                let status = namespace_proxy_main(args, shutdown_token).await.inspect_err(|err| {
                     log::error!("namespace proxy error: {err}");
+                })?;
+                if !status.success() {
+                    // It has already said why.
+                    return Err(std::io::Error::other(format!(
+                        "the process in the new namespace ended with {status}"
+                    )));
                 }
                 return Ok(0);
             }

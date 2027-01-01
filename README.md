@@ -76,6 +76,12 @@ package `musl-tools` of Debian and Ubuntu:
 cargo build --release --features mimalloc --target x86_64-unknown-linux-musl
 ```
 
+### Tests
+
+`cargo test` runs the unit tests. On Linux, it also tests `--unshare` with the program itself. Each of these tests makes new namespaces
+first, so they need no rights and change nothing outside. If your system does not allow that, they are skipped. Other integration tests
+run tun2proxy with proxies in containers, see [tests/run-tests.sh](tests/run-tests.sh).
+
 ### Building Framework for Apple Devices
 
 To build an XCFramework for macOS and iOS, run the following:

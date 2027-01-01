@@ -52,6 +52,15 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: cargo test --verbose --lib --all-features
 
+      - name: Test --unshare
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        env:
+          TUN2PROXY_TESTS_NEED_NAMESPACES: 1
+        run: |
+          # By default, Ubuntu takes all rights in a new namespace from everybody but root.
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+          cargo test --verbose --test unshare --all-features
+
   build_n_test_android:
     strategy:
       fail-fast: false
