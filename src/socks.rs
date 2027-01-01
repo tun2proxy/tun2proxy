@@ -280,8 +280,12 @@ impl SocksProxyImpl {
             return Err(crate::Error::from(format!("SOCKS {what} failed: {}", response.reply)).into());
         }
         if self.command == Command::UdpAssociate {
-            self.udp_associate = Some(SocketAddr::try_from(&response.address)?);
-            // log::trace!("UDP associate recieved address {}", response.address);
+            let mut relay = SocketAddr::try_from(&response.address)?;
+            if relay.ip().is_unspecified() {
+                // The server does not say on which of its addresses it takes the datagrams. So use the one that we know.
+                relay.set_ip(self.server_addr.ip());
+            }
+            self.udp_associate = Some(relay);
         }
 
         self.state = SocksState::Established;
@@ -575,6 +579,25 @@ mod tests {
         assert_eq!(take_output(&mut handler), CONNECT);
         push_server_data(&mut handler, SUCCESS).await;
         assert!(handler.connection_established());
+    }
+
+    /// A server that listens on all of its addresses may give none for its datagrams. This one is where we have found it.
+    #[tokio::test]
+    async fn a_relay_without_an_address_is_on_the_server() {
+        for (relay, expected) in [
+            ("0.0.0.0:7000", "127.0.0.1:7000"),
+            ("[::]:7000", "127.0.0.1:7000"),
+            ("192.0.2.7:7000", "192.0.2.7:7000"),
+        ] {
+            let mut handler = handler(None, Command::UdpAssociate, false);
+            push_server_data(&mut handler, &[5, 0]).await;
+            let mut answer = vec![5, 0, 0];
+            Address::from(relay.parse::<SocketAddr>().unwrap())
+                .write_to_stream(&mut answer)
+                .unwrap();
+            push_server_data(&mut handler, &answer).await;
+            assert_eq!(handler.get_udp_associate(), Some(expected.parse().unwrap()), "{relay}");
+        }
     }
 
     /// However the answers of the server arrive, everything behind them reaches the client.
