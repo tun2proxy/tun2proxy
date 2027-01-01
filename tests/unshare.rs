@@ -16,6 +16,7 @@ use nix::{
 };
 use std::{
     ffi::OsString,
+    fs::File,
     io::Read,
     net::{TcpListener, UdpSocket},
     path::Path,
@@ -23,15 +24,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// In the sandbox, this is a file system of its own in memory.
-const SPACE: &str = "/mnt";
+/// In the sandbox, this is a file system of its own in memory. So what tun2proxy puts there also ends with the test.
+const SPACE: &str = "/tmp";
+
+/// In the sandbox, this is the program to test.
+const PROGRAM: &str = "/tmp/tun2proxy";
 
 /// Calls `test` in new namespaces, which is this program once more, with only the test that has this name.
 fn sandbox(name: &str, test: impl FnOnce()) {
     const IS_INSIDE: &str = "TUN2PROXY_TESTS_SANDBOX";
     if std::env::var_os(IS_INSIDE).is_some() {
+        // Cargo also sets this variable when the tests run. They may have been copied since the program was built.
+        let program = std::env::var_os("CARGO_BIN_EXE_tun2proxy-bin").unwrap_or_else(|| env!("CARGO_BIN_EXE_tun2proxy-bin").into());
         run("ip", &["link", "set", "lo", "up"]);
-        run("mount", &["-t", "tmpfs", "tests", SPACE]);
+        run("mount", &["-t", "tmpfs", "tests", "/mnt"]);
+        File::create("/mnt/tun2proxy").unwrap();
+        run("mount", &["--bind", program.to_str().unwrap(), "/mnt/tun2proxy"]);
+        // Only now, because the program may come from there.
+        run("mount", &["--move", "/mnt", SPACE]);
         return test();
     }
     let unshare = |command: &[OsString]| {
@@ -58,32 +68,22 @@ fn run(program: &str, arguments: &[&str]) {
 
 /// Starts tun2proxy with `--unshare`.
 fn tun2proxy(arguments: &[&str]) -> Child {
-    // Cargo also sets this variable when the tests run. They may have been copied since the program was built.
-    let program = std::env::var_os("CARGO_BIN_EXE_tun2proxy-bin").unwrap_or_else(|| env!("CARGO_BIN_EXE_tun2proxy-bin").into());
-    let mut command = Command::new(program);
-    command.arg("--unshare").args(arguments).stdin(Stdio::null());
+    let mut command = Command::new(PROGRAM);
+    command.arg("--unshare").args(arguments).stdin(Stdio::null()).current_dir("/");
     command.spawn().unwrap()
 }
 
-/// Starts tun2proxy with a proxy on this host. Looks up a name behind the tunnel, and waits until the question arrives at the proxy.
-fn ask_through_the_tunnel(host: &str) {
+/// Starts tun2proxy with these options and a proxy on this host. Runs a script of the shell behind the tunnel, which has to look up a name,
+/// and waits until the question arrives at the proxy.
+fn ask_through_the_tunnel(options: &[&str], host: &str, script: &str) {
     let is_ipv6 = host.starts_with('[');
     let listener = TcpListener::bind(if is_ipv6 { "[::1]:0" } else { "127.0.0.1:0" }).unwrap();
     listener.set_nonblocking(true).unwrap();
     let proxy = format!("http://{host}:{}", listener.local_addr().unwrap().port());
-    let mut tunnel = tun2proxy(&[
-        "--setup",
-        "--dns",
-        "over-tcp",
-        "--proxy",
-        &proxy,
-        "--",
-        "getent",
-        "hosts",
-        "target.test",
-    ]);
+    let further_options = ["--setup", "--dns", "over-tcp", "--proxy", &proxy, "--", "sh", "-c", script];
+    let mut tunnel = tun2proxy(&[options, &further_options].concat());
     let (mut connection, _) = wait_for("the connection", || {
-        assert_eq!(tunnel.try_wait().unwrap(), None);
+        assert!(tunnel.try_wait().unwrap().is_none_or(|status| status.success()));
         listener.accept().ok()
     });
     connection.set_nonblocking(false).unwrap();
@@ -162,7 +162,7 @@ fn the_status_tells_of_an_error_in_the_namespace() {
 fn the_proxy_can_have_a_name() {
     sandbox("the_proxy_can_have_a_name", || {
         serve_names();
-        ask_through_the_tunnel("proxy.test");
+        ask_through_the_tunnel(&[], "proxy.test", "getent hosts target.test");
     });
 }
 
@@ -170,7 +170,7 @@ fn the_proxy_can_have_a_name() {
 #[test]
 fn the_proxy_can_have_an_ipv6_address() {
     sandbox("the_proxy_can_have_an_ipv6_address", || {
-        ask_through_the_tunnel("[::1]");
+        ask_through_the_tunnel(&[], "[::1]", "getent hosts target.test");
     });
 }
 
@@ -203,5 +203,17 @@ fn nothing_is_left_after_a_signal_to_the_first_process() {
                 (result == Err(Errno::ECHILD)).then_some(())
             });
         }
+    });
+}
+
+/// Only the first process puts itself there. The other one has to remain its child.
+#[cfg(feature = "daemonize")]
+#[test]
+fn it_can_run_in_the_background() {
+    sandbox("it_can_run_in_the_background", || {
+        // A process in the background works in this directory, where everybody can put files.
+        std::fs::write(format!("{SPACE}/.env"), "FROM_SOMEBODY=1\n").unwrap();
+        let script = "test -z \"$FROM_SOMEBODY\" && getent hosts target.test";
+        ask_through_the_tunnel(&["--daemonize"], "127.0.0.1", script);
     });
 }

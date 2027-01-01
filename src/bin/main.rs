@@ -7,11 +7,21 @@ use tun2proxy::{Args, BoxError};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<(), BoxError> {
-    dotenvy::dotenv().ok();
     let args = Args::parse_args();
 
+    // With `--unshare`, there is another process with the same options later, in the new namespace. It has the environment of this one, and
+    // is in the background with it. There, a file `.env` can be from anybody.
+    #[cfg(all(target_os = "linux", feature = "unshare"))]
+    let is_first = args.socket_transfer_fd.is_none();
+    #[cfg(not(all(target_os = "linux", feature = "unshare")))]
+    let is_first = true;
+
+    if is_first {
+        dotenvy::dotenv().ok();
+    }
+
     #[cfg(all(unix, feature = "daemonize"))]
-    if args.daemonize {
+    if args.daemonize && is_first {
         let stdout = std::fs::File::create("/tmp/tun2proxy.out")?;
         let stderr = std::fs::File::create("/tmp/tun2proxy.err")?;
         let daemonize = daemonize::Daemonize::new()
