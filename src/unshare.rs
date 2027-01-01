@@ -2,6 +2,7 @@
 
 use nix::{
     libc,
+    mount::{MsFlags, mount, umount},
     sys::{
         prctl::set_pdeathsig,
         signal::{Signal, kill},
@@ -9,9 +10,13 @@ use nix::{
     unistd::{Pid, getpid, getppid},
 };
 use std::{
+    fs::{self, Permissions},
     io,
     net::{Ipv4Addr, UdpSocket},
-    os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, process::ExitStatusExt},
+    },
     process::ExitStatus,
     time::Duration,
 };
@@ -35,6 +40,34 @@ pub(crate) fn turn_on_loopback() -> io::Result<()> {
         set_flags(socket.as_raw_fd(), &request)?;
     }
     Ok(())
+}
+
+/// Replaces the file that tproxy-config has mounted over /etc/resolv.conf by one with the same content that can be changed.
+///
+/// That file is read-only. It is also deleted already, and the kernel mounts nothing over a deleted file, so a second tun2proxy could not
+/// do that either. This is only for a mount namespace of our own.
+pub(crate) fn make_resolv_conf_writable() -> io::Result<()> {
+    const RESOLV_CONF: &str = "/etc/resolv.conf";
+    const NONE: Option<&str> = None;
+
+    let content = fs::read(RESOLV_CONF)?;
+    if let Err(err) = umount(RESOLV_CONF) {
+        // tproxy-config writes to the file itself if it cannot mount another one.
+        log::debug!("Nothing to replace at {RESOLV_CONF}: {err}");
+        return Ok(());
+    }
+    // The new file is in a file system of its own, which lasts as long as the file is mounted. So nothing has to be deleted later. Its
+    // directory is only needed for a moment, and nobody else sees that.
+    let directory = std::env::temp_dir();
+    let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
+    mount(Some("tmpfs"), &directory, Some("tmpfs"), flags, NONE)?;
+    let file = directory.join("resolv.conf");
+    let result = fs::write(&file, content)
+        // Do not depend on the umask, as all users need to be able to read the file.
+        .and_then(|()| fs::set_permissions(&file, Permissions::from_mode(0o644)))
+        .and_then(|()| Ok(mount(Some(&file), RESOLV_CONF, NONE, MsFlags::MS_BIND, NONE)?));
+    umount(&directory)?;
+    result
 }
 
 /// Lets the process of `command` get this signal when the current one has ended, in whatever way.

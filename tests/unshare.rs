@@ -184,6 +184,26 @@ fn programs_can_talk_to_each_other() {
     });
 }
 
+/// The client of a VPN does that, for example.
+#[test]
+fn programs_can_write_to_resolv_conf() {
+    sandbox("programs_can_write_to_resolv_conf", || {
+        let output = output_behind_the_tunnel("echo nameserver 192.0.2.53 >/etc/resolv.conf && cat /etc/resolv.conf");
+        assert_eq!(output, "nameserver 192.0.2.53\n");
+    });
+}
+
+/// Like this, all connections take two hops.
+#[test]
+fn a_second_tunnel_can_run_behind_the_first_one() {
+    sandbox("a_second_tunnel_can_run_behind_the_first_one", || {
+        // The parent of the last script is the second tunnel.
+        let second = format!("{PROGRAM} --unshare --setup --proxy socks5://127.0.0.1:1 -- sh -c 'cat /etc/resolv.conf; kill $PPID'");
+        let output = output_behind_the_tunnel(&second);
+        assert!(output.contains("\nnameserver 10.0.0.1\n"), "{output}");
+    });
+}
+
 /// Nobody has to know which processes there are, and no part of a chain goes on without the others.
 #[test]
 fn nothing_is_left_after_a_signal_to_the_first_process() {

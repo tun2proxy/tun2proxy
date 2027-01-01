@@ -366,6 +366,11 @@ pub async fn general_run_async(
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     if args.setup {
         restore = Some(tproxy_config::tproxy_setup(&tproxy_args).await?);
+        // Only what runs in the new namespace can change the name server there, so it may.
+        #[cfg(all(target_os = "linux", feature = "unshare"))]
+        if args.socket_transfer_fd.is_some() {
+            crate::unshare::make_resolv_conf_writable()?;
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "unshare"))]

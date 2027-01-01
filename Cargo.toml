@@ -27,7 +27,7 @@ default = ["udpgw", "unshare", "daemonize", "vsock"]
 udpgw = []
 # Only the binaries use it, for --daemonize on unix.
 daemonize = ["dep:daemonize", "dep:windows-service"]
-unshare = ["tokio/process", "bincode-next", "nix/ioctl", "nix/signal"]
+unshare = ["tokio/process", "bincode-next", "nix/ioctl", "nix/mount", "nix/signal"]
 vsock = ["dep:tokio-vsock"]
 # A faster allocator for tun2proxy-bin if it is built for musl. It needs a C compiler for this target, such as musl-gcc.
 mimalloc = ["dep:mimalloc"]
