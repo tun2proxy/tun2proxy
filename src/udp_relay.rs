@@ -176,10 +176,7 @@ impl<C: DatagramClient> UdpRelay<C> {
         match answer {
             Ok(answer) if answer.len() <= max_len => self.client.add(&answer),
             Ok(answer) => {
-                log::debug!(
-                    "dropped a datagram with {} bytes, because only {max_len} fit into a packet",
-                    answer.len()
-                );
+                log::debug!("dropped a datagram with {} bytes, because {max_len} is the limit", answer.len());
                 Ok(())
             }
             Err(err) => {

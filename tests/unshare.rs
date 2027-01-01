@@ -15,6 +15,7 @@ use nix::{
     unistd::Pid,
 };
 use std::{
+    collections::HashSet,
     ffi::OsString,
     fs::File,
     io::{Read, Write},
@@ -30,6 +31,12 @@ const SPACE: &str = "/tmp";
 /// In the sandbox, this is the program to test.
 const PROGRAM: &str = "/tmp/tun2proxy";
 
+/// In the sandbox, this is the program with these tests.
+const TESTS: &str = "/tmp/tests";
+
+/// On a busy computer, everything can take a while. A test only waits for so long if it fails.
+const LIMIT: Duration = Duration::from_secs(60);
+
 /// Calls `test` in new namespaces, which is this program once more, with only the test that has this name.
 fn sandbox(name: &str, test: impl FnOnce()) {
     const IS_INSIDE: &str = "TUN2PROXY_TESTS_SANDBOX";
@@ -38,9 +45,12 @@ fn sandbox(name: &str, test: impl FnOnce()) {
         let program = std::env::var_os("CARGO_BIN_EXE_tun2proxy-bin").unwrap_or_else(|| env!("CARGO_BIN_EXE_tun2proxy-bin").into());
         run("ip", &["link", "set", "lo", "up"]);
         run("mount", &["-t", "tmpfs", "tests", "/mnt"]);
-        File::create("/mnt/tun2proxy").unwrap();
-        run("mount", &["--bind", program.to_str().unwrap(), "/mnt/tun2proxy"]);
-        // Only now, because the program may come from there.
+        for (program, name) in [(program, "tun2proxy"), (std::env::current_exe().unwrap().into(), "tests")] {
+            let path = format!("/mnt/{name}");
+            File::create(&path).unwrap();
+            run("mount", &["--bind", program.to_str().unwrap(), &path]);
+        }
+        // Only now, because the programs may come from there.
         run("mount", &["--move", "/mnt", SPACE]);
         return test();
     }
@@ -87,7 +97,7 @@ fn ask_through_the_tunnel(options: &[&str], host: &str, script: &str, targets: &
         listener.accept().ok()
     });
     connection.set_nonblocking(false).unwrap();
-    connection.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    connection.set_read_timeout(Some(LIMIT)).unwrap();
     for target in targets {
         let mut request = Vec::new();
         while !request.ends_with(b"\r\n\r\n") {
@@ -132,25 +142,30 @@ fn serve_names() {
 
 /// Runs a script of the shell behind the tunnel, and returns what it prints.
 fn output_behind_the_tunnel(script: &str) -> String {
+    output_with(&["--proxy", "socks5://127.0.0.1:1"], script)
+}
+
+/// The same with these options.
+fn output_with(options: &[&str], script: &str) -> String {
     let (script, result) = (
         format!("({script}) >{SPACE}/out 2>&1; mv {SPACE}/out {SPACE}/result"),
         format!("{SPACE}/result"),
     );
-    let mut tunnel = tun2proxy(&["--setup", "--proxy", "socks5://127.0.0.1:1", "--", "sh", "-c", &script]);
+    let mut tunnel = tun2proxy(&[options, &["--setup", "--", "sh", "-c", &script]].concat());
     wait_for("the script", || {
         assert_eq!(tunnel.try_wait().unwrap(), None);
         std::fs::read_to_string(&result).ok()
     })
 }
 
-/// Waits until `condition` returns something. That may take a while on a busy computer.
+/// Waits until `condition` returns something.
 fn wait_for<T>(what: &str, mut condition: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
     loop {
         if let Some(result) = condition() {
             return result;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "{what} takes too long");
+        assert!(start.elapsed() < LIMIT, "{what} takes too long");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -223,6 +238,78 @@ fn two_tunnels_can_be_in_the_same_namespace() {
             getent hosts target.test"
         );
         ask_through_the_tunnel(&[], "127.0.0.1", &script, &["192.0.2.80:8080", "8.8.8.8:53"]);
+    });
+}
+
+/// What [`send_datagrams_of_all_sizes`] runs behind the tunnel.
+#[test]
+#[ignore = "only works behind the tunnel of other tests"]
+fn datagrams_of_all_sizes_come_back() {
+    for program in 1..=8 {
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.connect("192.0.2.7:7").unwrap();
+        // The other test also waits, so this has to be less.
+        socket.set_read_timeout(Some(LIMIT / 3)).unwrap();
+        for len in [100, 1472, 1473, 5000, 65507] {
+            let sent = (0..len).map(|place| (place / 256 + place + program) as u8).collect::<Vec<_>>();
+            socket.send(&sent).unwrap();
+            let mut answer = vec![0; 1 << 16];
+            let received = socket.recv(&mut answer).map(|len| &answer[..len]);
+            assert!(
+                received.is_ok_and(|received| received == sent),
+                "{len} bytes of program {program} do not come back"
+            );
+        }
+    }
+}
+
+/// Behind a tunnel with several queues, several programs send datagrams of all sizes to 192.0.2.7:7, and wait for the same as an answer. The
+/// kernel cuts large ones into fragments, and these come to another queue than the small ones of the same program.
+fn send_datagrams_of_all_sizes(options: &[&str]) {
+    let script = format!("{TESTS} --ignored --exact datagrams_of_all_sizes_come_back");
+    // Each program is a single stream, however slow it is.
+    let further_options = ["--proxy", "none", "--queues", "4", "--udp-timeout", "1000"];
+    let output = output_with(&[options, &further_options].concat(), &script);
+    assert!(output.contains("test result: ok. 1 passed"), "{output}");
+}
+
+/// The server cannot know which datagrams belong together if they come from different ports.
+#[test]
+fn a_program_can_send_datagrams_of_all_sizes() {
+    sandbox("a_program_can_send_datagrams_of_all_sizes", || {
+        run("ip", &["address", "add", "192.0.2.7", "dev", "lo"]);
+        let server = UdpSocket::bind("192.0.2.7:7").unwrap();
+        let (sender, clients) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut datagram = vec![0; 1 << 16];
+            loop {
+                let (len, client) = server.recv_from(&mut datagram).unwrap();
+                sender.send(client).unwrap();
+                server.send_to(&datagram[..len], client).unwrap();
+            }
+        });
+        send_datagrams_of_all_sizes(&[]);
+        assert_eq!(clients.try_iter().collect::<HashSet<_>>().len(), 8);
+    });
+}
+
+/// The gateway sends back each packet, which is what it would do for a server that does the same.
+#[cfg(feature = "udpgw")]
+#[test]
+fn datagrams_of_all_sizes_can_go_through_a_gateway() {
+    sandbox("datagrams_of_all_sizes_can_go_through_a_gateway", || {
+        let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = gateway.local_addr().unwrap().to_string();
+        let (sender, connections) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                let (connection, _) = gateway.accept().unwrap();
+                sender.send(()).unwrap();
+                std::thread::spawn(move || std::io::copy(&mut &connection, &mut &connection));
+            }
+        });
+        send_datagrams_of_all_sizes(&["--udpgw-server", &address]);
+        assert_eq!(connections.try_iter().count(), 8);
     });
 }
 

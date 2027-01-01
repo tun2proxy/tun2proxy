@@ -193,7 +193,12 @@ async fn process_udp(
     };
 
     if packet.data.len() > udp_mtu as usize {
-        let generation = state.replace_generation(conn_id).await;
+        // Only this datagram is lost. The others of its session still need the same socket.
+        let current = state.sessions.lock().await.get(&conn_id).map(|session| session.generation);
+        let generation = match current {
+            Some(generation) => generation,
+            None => state.replace_generation(conn_id).await,
+        };
         return Err((
             generation,
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "udp request exceeds configured MTU").into(),
@@ -708,6 +713,33 @@ mod tests {
 
         assert!(process_udp(512, 5, state.clone(), client_activity, tx, packet).await.is_err());
         assert!(!state.sessions.lock().await.contains_key(&42));
+    }
+
+    /// The server would take the datagrams after it for those of another client if they came from another port.
+    #[tokio::test]
+    async fn a_datagram_that_is_too_large_does_not_end_its_session() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = Address::SocketAddress(server.local_addr().unwrap());
+        let state = ClientSessions::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<OutboundItem>(4);
+        let process = |len| {
+            let header = tun2proxy::udpgw::UdpgwHeader::new(UdpFlag::DATA, 43);
+            let packet = Packet::new(header, Some(address.clone()), &vec![0x5a; len]);
+            process_udp(512, 5, state.clone(), Arc::new(AtomicU64::new(now_millis())), tx.clone(), packet)
+        };
+        let receive = async || {
+            let limit = std::time::Duration::from_secs(1);
+            tokio::time::timeout(limit, server.recv_from(&mut [0; 1024]))
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        process(511).await.unwrap();
+        let (_, client) = receive().await;
+        let (generation, _) = process(513).await.unwrap_err();
+        assert_eq!(state.generations.lock().await.get(&43), Some(&generation));
+        process(512).await.unwrap();
+        assert_eq!(receive().await, (512, client));
     }
 
     #[tokio::test]

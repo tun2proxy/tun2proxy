@@ -406,7 +406,8 @@ where
 
 /// The same as [`run`] for all queues of a device. As long as their number does not change, the kernel puts all packets
 /// of a connection into the same one. So each queue has a stack of its own, which only knows the connections in it, and
-/// threads for this stack and its sessions.
+/// threads for this stack and its sessions. Only large datagrams can come to another queue, because they are cut into
+/// fragments. So the stacks help each other with these.
 ///
 /// `vnet_hdr` tells whether each packet from and to the device has a virtual network header, which allows large packets.
 pub(crate) async fn run_with_queues(
@@ -416,7 +417,8 @@ pub(crate) async fn run_with_queues(
     args: Args,
     shutdown_token: CancellationToken,
 ) -> crate::Result<usize> {
-    let serve_all = |service: Arc<Service>, config: ipstack::IpStackConfig, stop_token| {
+    let serve_all = |service: Arc<Service>, mut config: ipstack::IpStackConfig, stop_token| {
+        config.multi_queue(queues.len() > 1);
         let serve = move |queue, crew: Arc<Crew>| {
             let (service, config) = (service.clone(), config.clone());
             async move {
@@ -598,7 +600,8 @@ impl Service {
         let udpgw_client = args.udpgw_server.map(|addr| {
             log::info!("UDP Gateway enabled, server: {addr}");
             let client = Arc::new(UdpGwClient::new(
-                mtu,
+                // The tunnel takes larger datagrams than its MTU, in fragments.
+                u16::MAX,
                 args.udpgw_connections.unwrap_or(UDPGW_MAX_CONNECTIONS),
                 args.udpgw_keepalive.map(Duration::from_secs).unwrap_or(UDPGW_KEEPALIVE_TIME),
                 args.udp_timeout,

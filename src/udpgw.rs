@@ -675,7 +675,8 @@ impl UdpGwClient {
     ///
     /// # Returns
     ///
-    /// Returns `Ok(())` if the packet is sent successfully, otherwise returns an error.
+    /// Returns `Ok(())` if the packet is sent successfully, otherwise returns an error. But it is none if the datagram is too
+    /// large for the gateway, and so is lost like in a network.
     pub(crate) async fn send_udpgw_packet(
         ipv6_enabled: bool,
         data: &[u8],
@@ -686,7 +687,14 @@ impl UdpGwClient {
         if !ipv6_enabled && remote_addr.get_type() == socks5_impl::AddressType::IPv6 {
             return Err("ipv6 not support".into());
         }
-        let out_data: Vec<u8> = Packet::build_packet_from_address(conn_id, remote_addr, data)?.into();
+        let packet = match Packet::build_packet_from_address(conn_id, remote_addr, data) {
+            Ok(packet) => packet,
+            Err(e) => {
+                log::debug!("[UdpGw] lost a datagram with {} bytes to {remote_addr}: {e}", data.len());
+                return Ok(());
+            }
+        };
+        let out_data: Vec<u8> = packet.into();
         stream.write_all(&out_data).await?;
 
         Ok(())
@@ -808,6 +816,21 @@ mod tests {
         let max_payload = (u16::MAX as usize) - UdpgwHeader::static_len() - addr.len();
         assert!(Packet::build_packet_from_address(1, &addr, &vec![0u8; max_payload]).is_ok());
         assert!(Packet::build_packet_from_address(1, &addr, &vec![0u8; max_payload + 1]).is_err());
+    }
+
+    /// The length of a packet has two bytes, and that includes the address. So the largest datagrams to a long name do not fit.
+    #[tokio::test]
+    async fn a_datagram_that_is_too_large_does_not_end_the_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let (_reader, mut writer) = client.into_split();
+        let addr = Address::from(("a-name-with-more-than-twenty-bytes.test", 53));
+        for data in [&[7; 65_507][..], b"small"] {
+            UdpGwClient::send_udpgw_packet(false, data, &addr, 1, &mut writer).await.unwrap();
+        }
+        let packet = Packet::retrieve_from_async_stream(&mut server).await.unwrap();
+        assert_eq!(packet.data, b"small");
     }
 
     #[test]
