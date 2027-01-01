@@ -272,7 +272,12 @@ impl SocksProxyImpl {
         let response = response?;
         self.server_inbuf.drain(0..response.len());
         if response.reply != protocol::Reply::Succeeded {
-            return Err(crate::Error::from(format!("SOCKS connection failed: {}", response.reply)).into());
+            let what = if self.command == Command::UdpAssociate {
+                "UDP ASSOCIATE"
+            } else {
+                "connection"
+            };
+            return Err(crate::Error::from(format!("SOCKS {what} failed: {}", response.reply)).into());
         }
         if self.command == Command::UdpAssociate {
             self.udp_associate = Some(SocketAddr::try_from(&response.address)?);
@@ -398,6 +403,9 @@ impl ProxyHandlerManager for SocksProxyManager {
         udp_associate: bool,
     ) -> std::io::Result<Arc<Mutex<dyn ProxyHandler>>> {
         use socks5_impl::protocol::Command::{Connect, UdpAssociate};
+        if udp_associate && self.version == Version::V4 {
+            return Err(Error::from("Protocol not supported by SOCKS4 proxy").into());
+        }
         let command = if udp_associate { UdpAssociate } else { Connect };
         let credentials = self.credentials.clone();
         Ok(Arc::new(Mutex::new(SocksProxyImpl::new(

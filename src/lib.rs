@@ -1833,6 +1833,18 @@ mod session_tests {
         tunnel.stop().await;
     }
 
+    /// There is no way to ask such a proxy for them. SOCKS4 was asked for a connection to their destination instead.
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_without_datagrams_does_not_hear_of_any() {
+        for proxy_type in ["socks4", "http"] {
+            let tunnel = Tunnel::start(proxy_type).await;
+            tunnel.to_stack.send(first_packet(UDP, "10.0.0.2", "192.0.2.1")).unwrap();
+            let connection = tokio::time::timeout(Duration::from_secs(1), tunnel.proxy.accept()).await;
+            assert!(connection.is_err(), "{proxy_type}");
+            tunnel.stop().await;
+        }
+    }
+
     /// The client has sent something and is gone before the proxy has answered. And right with its answer, the proxy sends data for the
     /// client. This cannot arrive any more, but what the client has sent does.
     #[tokio::test(start_paused = true)]
