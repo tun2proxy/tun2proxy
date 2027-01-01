@@ -255,7 +255,7 @@ def github_step_summary_path():
 
 
 class OutcomeRecordingResult(unittest.TextTestResult):
-    """Text test result that additionally records whether each test passed."""
+    """Text test result that additionally records whether each test passed, or why it was skipped."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -279,12 +279,17 @@ class OutcomeRecordingResult(unittest.TextTestResult):
         if err is not None:
             self.outcomes.append((subtest, False))
 
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.outcomes.append((test, reason))
 
-def write_step_summary(path, outcomes):
+
+def write_step_summary(path, title, outcomes):
     """Append a table with the outcome of each test to the GitHub Actions job summary."""
-    passed = sum(1 for _, ok in outcomes if ok)
+    passed = sum(1 for _, ok in outcomes if ok is True)
+    tested = sum(1 for _, ok in outcomes if isinstance(ok, bool))
     lines = [
-        '### Integration tests: %d of %d passed' % (passed, len(outcomes)),
+        '### %s: %d of %d passed' % (title, passed, tested),
         '',
         '| Test | Result |',
         '| --- | :---: |',
@@ -292,7 +297,7 @@ def write_step_summary(path, outcomes):
     for test, ok in outcomes:
         # Errors outside of a test method (e.g. in setUpClass) are not reported as a TestCase.
         name = test.id().rpartition('.')[2] if isinstance(test, unittest.TestCase) else str(test)
-        lines.append('| `%s` | %s |' % (name, '✅' if ok else '❌'))
+        lines.append('| `%s` | %s |' % (name, {True: '✅', False: '❌'}.get(ok, 'skipped: %s' % ok)))
     with open(path, 'a', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n\n')
 
@@ -300,12 +305,13 @@ def write_step_summary(path, outcomes):
 class TestRunner(unittest.TextTestRunner):
     """Text test runner that also writes a job summary when running in GitHub Actions."""
     resultclass = OutcomeRecordingResult
+    summary_title = 'Integration tests'
 
     def run(self, test):
         result = super().run(test)
         path = github_step_summary_path()
         if path is not None:
-            write_step_summary(path, result.outcomes)
+            write_step_summary(path, self.summary_title, result.outcomes)
         return result
 
 
