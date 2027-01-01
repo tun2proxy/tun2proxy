@@ -113,6 +113,19 @@ fn serve_names() {
     });
 }
 
+/// Runs a script of the shell behind the tunnel, and returns what it prints.
+fn output_behind_the_tunnel(script: &str) -> String {
+    let (script, result) = (
+        format!("({script}) >{SPACE}/out 2>&1; mv {SPACE}/out {SPACE}/result"),
+        format!("{SPACE}/result"),
+    );
+    let mut tunnel = tun2proxy(&["--setup", "--proxy", "socks5://127.0.0.1:1", "--", "sh", "-c", &script]);
+    wait_for("the script", || {
+        assert_eq!(tunnel.try_wait().unwrap(), None);
+        std::fs::read_to_string(&result).ok()
+    })
+}
+
 /// Waits until `condition` returns something. That may take a while on a busy computer.
 fn wait_for<T>(what: &str, mut condition: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
@@ -150,5 +163,15 @@ fn the_proxy_can_have_a_name() {
 fn the_proxy_can_have_an_ipv6_address() {
     sandbox("the_proxy_can_have_an_ipv6_address", || {
         ask_through_the_tunnel("[::1]");
+    });
+}
+
+/// For example, Tor listens at 127.0.0.1, and a second tun2proxy can be its client.
+#[test]
+fn programs_can_talk_to_each_other() {
+    sandbox("programs_can_talk_to_each_other", || {
+        // The kernel only has an entry for this address while the device is on.
+        let entries = output_behind_the_tunnel("grep 127.0.0.1 /proc/net/fib_trie");
+        assert!(entries.contains("127.0.0.1"), "{entries}");
     });
 }

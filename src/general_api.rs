@@ -203,8 +203,12 @@ pub async fn general_run_async(
 ) -> std::io::Result<usize> {
     let mut args = args;
     #[cfg(all(target_os = "linux", feature = "unshare"))]
-    if let Some(addr) = args.proxy_addr {
-        args.proxy.addr = Some(addr.into());
+    if args.socket_transfer_fd.is_some() {
+        // This is the process in the new namespace.
+        if let Err(err) = crate::unshare::turn_on_loopback() {
+            log::warn!("127.0.0.1 cannot be used in the new namespace: {err}");
+        }
+        args.proxy.addr = args.proxy_addr.map(Into::into).or(args.proxy.addr);
     }
     let _proxy_addr = if !crate::proxy_over_vsock(&args)
         && let Some(addr) = args.proxy.addr.as_ref()
