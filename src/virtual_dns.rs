@@ -1,5 +1,5 @@
 use crate::error::Result;
-use hashlink::{LruCache, linked_hash_map::RawEntryMut};
+use hashlink::LruCache;
 use hickory_proto::{
     op::{MessageType, OpCode},
     rr::RecordType,
@@ -13,6 +13,9 @@ use std::{
 use tproxy_config::IpCidr;
 
 const MAPPING_TIMEOUT: u64 = 60; // Mapping timeout in seconds
+
+/// So many names keep their addresses, even if their mappings have timed out. That takes about 4 MB.
+const MAX_IDLE_MAPPINGS: usize = 16 * 1024;
 
 struct NameCacheEntry {
     name: String,
@@ -121,26 +124,6 @@ impl VirtualDns {
             name
         };
 
-        let now = Instant::now();
-
-        // Iterate through all entries of the LRU cache and remove those that have expired.
-        loop {
-            let (ip, entry) = match self.lru_cache.iter().next() {
-                None => break,
-                Some((ip, entry)) => (ip, entry),
-            };
-
-            // The entry has expired.
-            if now > entry.expiry {
-                let name = entry.name.clone();
-                self.lru_cache.remove(&ip.clone());
-                self.name_to_ip.remove(&name);
-                continue; // There might be another expired entry after this one.
-            }
-
-            break; // The entry has not expired and all following entries are newer.
-        }
-
         // Return the IP if it is stored inside our LRU cache.
         if let Some(ip) = self.name_to_ip.get(&insert_name) {
             let ip = *ip;
@@ -148,24 +131,44 @@ impl VirtualDns {
             return Ok(ip);
         }
 
-        // Otherwise, store name and IP pair inside the LRU cache.
-        let started_at = self.next_addr;
+        // An application can use an address for much longer than the answer was valid, and must never get to another name that way.
+        // So names are only forgotten if there are many of them, and even then, their addresses are the last ones to be used again.
+        while self.lru_cache.len() >= MAX_IDLE_MAPPINGS && self.forget_expired().is_some() {}
+        let ip = self.find_unused_ip()?.or_else(|| self.forget_expired());
+        let ip = ip.ok_or("Virtual IP space for DNS exhausted")?;
 
+        let expiry = Instant::now() + Duration::from_secs(MAPPING_TIMEOUT);
+        self.name_to_ip.insert(insert_name.clone(), ip);
+        self.lru_cache.insert(ip, NameCacheEntry { name: insert_name, expiry });
+        Ok(ip)
+    }
+
+    /// Forgets the name that nobody has used for the longest time, if its mapping has timed out. Returns its address.
+    fn forget_expired(&mut self) -> Option<IpAddr> {
+        let (_, oldest) = self.lru_cache.iter().next()?;
+        if Instant::now() <= oldest.expiry {
+            return None;
+        }
+        let (ip, oldest) = self.lru_cache.remove_lru()?;
+        self.name_to_ip.remove(&oldest.name);
+        Some(ip)
+    }
+
+    /// The next address that does not belong to a name, if there is one. They take turns.
+    fn find_unused_ip(&mut self) -> Result<Option<IpAddr>> {
+        let started_at = self.next_addr;
         loop {
-            if let RawEntryMut::Vacant(vacant) = self.lru_cache.raw_entry_mut().from_key(&self.next_addr) {
-                let expiry = Instant::now() + Duration::from_secs(MAPPING_TIMEOUT);
-                let name0 = insert_name.clone();
-                vacant.insert(self.next_addr, NameCacheEntry { name: insert_name, expiry });
-                self.name_to_ip.insert(name0, self.next_addr);
-                return Ok(self.next_addr);
-            }
-            self.next_addr = Self::increment_ip(self.next_addr)?;
-            if self.next_addr == self.broadcast_addr {
+            let ip = self.next_addr;
+            self.next_addr = Self::increment_ip(ip)?;
+            if [ip, self.next_addr].contains(&self.broadcast_addr) {
                 // Wrap around.
                 self.next_addr = self.network_addr;
             }
+            if !self.lru_cache.contains_key(&ip) {
+                return Ok(Some(ip));
+            }
             if self.next_addr == started_at {
-                return Err("Virtual IP space for DNS exhausted".into());
+                return Ok(None);
             }
         }
     }
@@ -235,19 +238,67 @@ mod tests {
         assert!(a_response.answers.is_empty());
     }
 
+    /// As if nobody had used the address for so long that its mapping has timed out.
+    fn expire(dns: &mut VirtualDns, ip: IpAddr) {
+        dns.lru_cache.peek_mut(&ip).unwrap().expiry = Instant::now() - Duration::from_secs(1);
+    }
+
+    /// An application may keep the address of a name for hours.
     #[test]
-    fn expired_mapping_is_reclaimed_and_active_mapping_can_be_touched() {
-        let mut dns = dns("198.18.0.0/29");
-        let name = "expired.example".to_string();
-        let ip = dns.find_or_allocate_ip(name.clone()).unwrap();
-        dns.lru_cache.get_mut(&ip).unwrap().expiry = Instant::now() - Duration::from_secs(1);
+    fn an_address_does_not_change_its_name() {
+        let mut dns = dns("198.18.0.0/15");
+        let first = dns.find_or_allocate_ip("first.example".to_string()).unwrap();
+        for i in 0..1000 {
+            expire(&mut dns, first);
+            let other = dns.find_or_allocate_ip(format!("{i}.example.")).unwrap();
+            assert_ne!(other, first);
+            assert_eq!(dns.resolve_ip(&other).unwrap(), &format!("{i}.example"));
+        }
+        assert_eq!(dns.resolve_ip(&first).unwrap(), "first.example");
+        assert_eq!(dns.find_or_allocate_ip("first.example".to_string()).unwrap(), first);
+    }
 
-        let reclaimed_ip = dns.find_or_allocate_ip(name.clone()).unwrap();
-        assert_eq!(reclaimed_ip, ip);
+    /// If all addresses are in use, the one that has not been used for the longest time changes its name, but only if its mapping
+    /// has timed out.
+    #[test]
+    fn addresses_are_used_again_when_there_are_no_others() {
+        for (pool, size) in [
+            ("198.18.0.0/29", 7),
+            ("2001:db8::/126", 3),
+            ("198.18.0.0/31", 1),
+            ("198.18.0.0/32", 1),
+        ] {
+            let mut dns = dns(pool);
+            let names: Vec<_> = (0..size).map(|i| format!("{i}.example")).collect();
+            let ips: Vec<_> = names.iter().map(|name| dns.find_or_allocate_ip(name.clone()).unwrap()).collect();
+            assert!(dns.find_or_allocate_ip("new.example".to_string()).is_err());
 
-        dns.lru_cache.get_mut(&ip).unwrap().expiry = Instant::now() - Duration::from_secs(1);
-        dns.touch_ip(&ip);
-        let touched_ip = dns.find_or_allocate_ip(name).unwrap();
-        assert_eq!(touched_ip, ip);
+            ips.iter().for_each(|ip| expire(&mut dns, *ip));
+            dns.touch_ip(&ips[0]);
+            let new = dns.find_or_allocate_ip("new.example".to_string()).ok();
+            assert_eq!(new, ips.get(1).copied());
+            if let Some(new) = new {
+                assert_eq!(dns.resolve_ip(&new).unwrap(), "new.example");
+            }
+            assert_eq!(dns.find_or_allocate_ip(names[0].clone()).unwrap(), ips[0]);
+            assert_eq!(dns.lru_cache.len(), dns.name_to_ip.len());
+        }
+    }
+
+    /// The memory for names has a limit. But a name that is forgotten does not leave its address to the next one.
+    #[test]
+    fn names_are_forgotten_if_there_are_many() {
+        let mut dns = dns("2001:db8::/64");
+        let first = dns.find_or_allocate_ip("first.example".to_string()).unwrap();
+        expire(&mut dns, first);
+        for i in 1..=MAX_IDLE_MAPPINGS {
+            let ip = dns.find_or_allocate_ip(format!("{i}.example")).unwrap();
+            assert_ne!(ip, first);
+            assert_eq!(dns.lru_cache.contains_key(&first), i < MAX_IDLE_MAPPINGS);
+        }
+        // Those that are in use stay, however many they are.
+        dns.find_or_allocate_ip("last.example".to_string()).unwrap();
+        assert_eq!(dns.lru_cache.len(), MAX_IDLE_MAPPINGS + 1);
+        assert_eq!(dns.name_to_ip.len(), MAX_IDLE_MAPPINGS + 1);
     }
 }
