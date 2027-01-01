@@ -8,15 +8,22 @@
 
 use std::{
     ffi::OsString,
+    io::Read,
+    net::{TcpListener, UdpSocket},
+    path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+
+/// In the sandbox, this is a file system of its own in memory.
+const SPACE: &str = "/mnt";
 
 /// Calls `test` in new namespaces, which is this program once more, with only the test that has this name.
 fn sandbox(name: &str, test: impl FnOnce()) {
     const IS_INSIDE: &str = "TUN2PROXY_TESTS_SANDBOX";
     if std::env::var_os(IS_INSIDE).is_some() {
         run("ip", &["link", "set", "lo", "up"]);
+        run("mount", &["-t", "tmpfs", "tests", SPACE]);
         return test();
     }
     let unshare = |command: &[OsString]| {
@@ -50,6 +57,62 @@ fn tun2proxy(arguments: &[&str]) -> Child {
     command.spawn().unwrap()
 }
 
+/// Starts tun2proxy with a proxy on this host. Looks up a name behind the tunnel, and waits until the question arrives at the proxy.
+fn ask_through_the_tunnel(host: &str) {
+    let is_ipv6 = host.starts_with('[');
+    let listener = TcpListener::bind(if is_ipv6 { "[::1]:0" } else { "127.0.0.1:0" }).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let proxy = format!("http://{host}:{}", listener.local_addr().unwrap().port());
+    let mut tunnel = tun2proxy(&[
+        "--setup",
+        "--dns",
+        "over-tcp",
+        "--proxy",
+        &proxy,
+        "--",
+        "getent",
+        "hosts",
+        "target.test",
+    ]);
+    let (mut connection, _) = wait_for("the connection", || {
+        assert_eq!(tunnel.try_wait().unwrap(), None);
+        listener.accept().ok()
+    });
+    connection.set_nonblocking(false).unwrap();
+    let mut request = [0; 19];
+    connection.read_exact(&mut request).unwrap();
+    assert_eq!(&request, b"CONNECT 8.8.8.8:53 ");
+}
+
+/// Makes the system look up names at 127.0.0.1, and answers all questions there with this address.
+fn serve_names() {
+    for (path, text) in [
+        ("/etc/resolv.conf", "nameserver 127.0.0.1\n"),
+        ("/etc/nsswitch.conf", "hosts: dns\n"),
+    ] {
+        if Path::new(path).exists() {
+            let own = format!("{SPACE}/{}", path.replace('/', "-"));
+            std::fs::write(&own, text).unwrap();
+            run("mount", &["--bind", &own, path]);
+        }
+    }
+    let socket = UdpSocket::bind("127.0.0.1:53").unwrap();
+    std::thread::spawn(move || {
+        loop {
+            let mut query = [0; 512];
+            let (len, client) = socket.recv_from(&mut query).unwrap();
+            // Behind the header comes the name, then its type and class.
+            let end = 12 + query[12..len].iter().position(|byte| *byte == 0).unwrap() + 5;
+            let is_ipv4 = query[end - 4..end - 2] == [0, 1];
+            let mut answer = [&query[..2], &[0x81, 0x80, 0, 1, 0, is_ipv4.into(), 0, 0, 0, 0], &query[12..end]].concat();
+            if is_ipv4 {
+                answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 127, 0, 0, 1]);
+            }
+            socket.send_to(&answer, client).unwrap();
+        }
+    });
+}
+
 /// Waits until `condition` returns something. That may take a while on a busy computer.
 fn wait_for<T>(what: &str, mut condition: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
@@ -70,5 +133,22 @@ fn the_status_tells_of_an_error_in_the_namespace() {
         let mut tunnel = tun2proxy(&["--setup", "--proxy", "socks5://127.0.0.1:1", "--tun", name]);
         let status = wait_for("the end", || tunnel.try_wait().unwrap());
         assert_eq!(status.code(), Some(1));
+    });
+}
+
+/// Only the first process can look it up, because there is no network in the new namespace yet.
+#[test]
+fn the_proxy_can_have_a_name() {
+    sandbox("the_proxy_can_have_a_name", || {
+        serve_names();
+        ask_through_the_tunnel("proxy.test");
+    });
+}
+
+/// A name can also lead there. The programs behind the tunnel do not need IPv6 for that.
+#[test]
+fn the_proxy_can_have_an_ipv6_address() {
+    sandbox("the_proxy_can_have_an_ipv6_address", || {
+        ask_through_the_tunnel("[::1]");
     });
 }

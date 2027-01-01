@@ -106,6 +106,12 @@ pub struct Args {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socket_transfer_fd: Option<i32>,
 
+    /// Address of the proxy, looked up in the global namespace for the new one.
+    #[cfg(all(target_os = "linux", feature = "unshare"))]
+    #[arg(long, value_name = "IP:PORT", hide(true))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_addr: Option<std::net::SocketAddr>,
+
     /// Specify a command to run with root-like capabilities in the new namespace
     /// when using `--unshare`.
     /// This could be useful to start additional daemons, e.g. `openvpn` instance.
@@ -292,6 +298,8 @@ impl Default for Args {
             unshare_pidfile: None,
             #[cfg(all(target_os = "linux", feature = "unshare"))]
             socket_transfer_fd: None,
+            #[cfg(all(target_os = "linux", feature = "unshare"))]
+            proxy_addr: None,
             #[cfg(all(target_os = "linux", feature = "unshare"))]
             admin_command: Vec::new(),
             #[cfg(all(target_os = "linux", feature = "vsock"))]

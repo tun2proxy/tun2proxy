@@ -202,6 +202,10 @@ pub async fn general_run_async(
     shutdown_token: tokio_util::sync::CancellationToken,
 ) -> std::io::Result<usize> {
     let mut args = args;
+    #[cfg(all(target_os = "linux", feature = "unshare"))]
+    if let Some(addr) = args.proxy_addr {
+        args.proxy.addr = Some(addr.into());
+    }
     let _proxy_addr = if !crate::proxy_over_vsock(&args)
         && let Some(addr) = args.proxy.addr.as_ref()
         && let Some(addr) = addr.resolve_using_tokio().await?.next()

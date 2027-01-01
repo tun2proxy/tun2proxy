@@ -566,7 +566,9 @@ impl Service {
                 let fd = reconstruct_socket(fd)?;
                 let socket = reconstruct_transfer_socket(fd)?;
                 let socket = Arc::new(Mutex::new(socket));
-                Some(Arc::new(create_socket_queue(socket, args.ipv6_enabled)))
+                // The option is about the programs behind the tunnel. The way to the proxy is a matter of its address.
+                let needs_ipv6 = server_addr.is_some_and(|addr| addr.is_ipv6());
+                Some(Arc::new(create_socket_queue(socket, args.ipv6_enabled || needs_ipv6)))
             }
         };
 

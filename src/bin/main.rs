@@ -139,6 +139,12 @@ async fn namespace_proxy_main(
     use nix::sys::stat::Mode;
     use std::os::fd::AsRawFd;
 
+    // The new namespace has no network yet, so the name of the proxy has to be looked up here.
+    let proxy_addr = match &_args.proxy.addr {
+        Some(addr) => addr.resolve_using_tokio().await?.next(),
+        None => None,
+    };
+
     let (socket, remote_fd) = tun2proxy::socket_transfer::create_transfer_socket_pair().await?;
 
     let fd = open("/proc/self/exe", OFlag::O_PATH, Mode::empty())?;
@@ -148,6 +154,7 @@ async fn namespace_proxy_main(
         .arg(format!("/proc/self/fd/{}", fd.as_raw_fd()))
         .arg("--socket-transfer-fd")
         .arg(remote_fd.as_raw_fd().to_string())
+        .args(proxy_addr.map(|addr| format!("--proxy-addr={addr}")))
         .args(std::env::args().skip(1))
         .kill_on_drop(true)
         .spawn();
