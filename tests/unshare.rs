@@ -17,7 +17,7 @@ use nix::{
 use std::{
     ffi::OsString,
     fs::File,
-    io::Read,
+    io::{Read, Write},
     net::{TcpListener, UdpSocket},
     path::Path,
     process::{Child, Command, Stdio},
@@ -74,8 +74,8 @@ fn tun2proxy(arguments: &[&str]) -> Child {
 }
 
 /// Starts tun2proxy with these options and a proxy on this host. Runs a script of the shell behind the tunnel, which has to look up a name,
-/// and waits until the question arrives at the proxy.
-fn ask_through_the_tunnel(options: &[&str], host: &str, script: &str) {
+/// and waits for the requests to connect to these targets, one within the other.
+fn ask_through_the_tunnel(options: &[&str], host: &str, script: &str, targets: &[&str]) {
     let is_ipv6 = host.starts_with('[');
     let listener = TcpListener::bind(if is_ipv6 { "[::1]:0" } else { "127.0.0.1:0" }).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -87,9 +87,18 @@ fn ask_through_the_tunnel(options: &[&str], host: &str, script: &str) {
         listener.accept().ok()
     });
     connection.set_nonblocking(false).unwrap();
-    let mut request = [0; 19];
-    connection.read_exact(&mut request).unwrap();
-    assert_eq!(&request, b"CONNECT 8.8.8.8:53 ");
+    connection.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    for target in targets {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            connection.read_exact(&mut byte).unwrap();
+            request.extend(byte);
+        }
+        let request = String::from_utf8(request).unwrap();
+        assert!(request.starts_with(&format!("CONNECT {target} ")), "{target}: {request}");
+        connection.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+    }
 }
 
 /// Makes the system look up names at 127.0.0.1, and answers all questions there with this address.
@@ -162,7 +171,7 @@ fn the_status_tells_of_an_error_in_the_namespace() {
 fn the_proxy_can_have_a_name() {
     sandbox("the_proxy_can_have_a_name", || {
         serve_names();
-        ask_through_the_tunnel(&[], "proxy.test", "getent hosts target.test");
+        ask_through_the_tunnel(&[], "proxy.test", "getent hosts target.test", &["8.8.8.8:53"]);
     });
 }
 
@@ -170,7 +179,7 @@ fn the_proxy_can_have_a_name() {
 #[test]
 fn the_proxy_can_have_an_ipv6_address() {
     sandbox("the_proxy_can_have_an_ipv6_address", || {
-        ask_through_the_tunnel(&[], "[::1]", "getent hosts target.test");
+        ask_through_the_tunnel(&[], "[::1]", "getent hosts target.test", &["8.8.8.8:53"]);
     });
 }
 
@@ -204,6 +213,19 @@ fn a_second_tunnel_can_run_behind_the_first_one() {
     });
 }
 
+/// The second one answers the questions for names, and its connections go through the first one.
+#[test]
+fn two_tunnels_can_be_in_the_same_namespace() {
+    sandbox("two_tunnels_can_be_in_the_same_namespace", || {
+        let script = format!(
+            "{PROGRAM} --setup --dns over-tcp --proxy http://192.0.2.80:8080 &
+            until grep -q 10.0.1.1 /etc/resolv.conf; do sleep 0.1; done
+            getent hosts target.test"
+        );
+        ask_through_the_tunnel(&[], "127.0.0.1", &script, &["192.0.2.80:8080", "8.8.8.8:53"]);
+    });
+}
+
 /// Nobody has to know which processes there are, and no part of a chain goes on without the others.
 #[test]
 fn nothing_is_left_after_a_signal_to_the_first_process() {
@@ -234,6 +256,6 @@ fn it_can_run_in_the_background() {
         // A process in the background works in this directory, where everybody can put files.
         std::fs::write(format!("{SPACE}/.env"), "FROM_SOMEBODY=1\n").unwrap();
         let script = "test -z \"$FROM_SOMEBODY\" && getent hosts target.test";
-        ask_through_the_tunnel(&["--daemonize"], "127.0.0.1", script);
+        ask_through_the_tunnel(&["--daemonize"], "127.0.0.1", script, &["8.8.8.8:53"]);
     });
 }

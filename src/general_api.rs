@@ -191,6 +191,29 @@ fn discard_early_packets(queues: &[tun::Device]) {
     }
 }
 
+/// Returns the address for the TUN device, and the one of the gateway behind it, which is also the name server of `--setup`.
+///
+/// Another tunnel in the same network namespace has the usual ones already. If they were the same, it would get the questions for names.
+/// So a network is skipped if another device has an address there.
+#[cfg(target_os = "linux")]
+fn tun_addresses(others: &[std::net::Ipv4Addr]) -> (std::net::Ipv4Addr, std::net::Ipv4Addr) {
+    let is_free = |number: &u8| !others.iter().any(|other| other.octets().starts_with(&[10, 0, *number]));
+    let number = (0..=u8::MAX).find(is_free).unwrap_or(0);
+    ([10, 0, number, 33].into(), [10, 0, number, 1].into())
+}
+
+/// Returns the IPv4 addresses of all network devices but the one with this name.
+#[cfg(target_os = "linux")]
+fn addresses_of_other_devices(name: Option<&str>) -> Vec<std::net::Ipv4Addr> {
+    let addresses = nix::ifaddrs::getifaddrs().inspect_err(|err| log::warn!("The addresses of other devices are unknown: {err}"));
+    addresses
+        .into_iter()
+        .flatten()
+        .filter(|device| Some(device.interface_name.as_str()) != name)
+        .filter_map(|device| Some(device.address?.as_sockaddr_in()?.ip()))
+        .collect()
+}
+
 /// Run the tun2proxy component with some arguments.
 ///
 /// To stop it, cancel `shutdown_token`, and wait until this returns. Then the TUN device is closed. If the runtime is shut down
@@ -219,6 +242,14 @@ pub async fn general_run_async(
     } else {
         None
     };
+
+    // Without `--setup`, others make the routes, and with a file descriptor, they have also set the address.
+    #[cfg(target_os = "linux")]
+    if args.setup && args.tun_fd.is_none() && (args.tun_ip, args.tun_gateway, args.tun_netmask) == (None, None, None) {
+        let (ip, gateway) = tun_addresses(&addresses_of_other_devices(args.tun.as_deref()));
+        // The gateway on a TAP device gets its address from here as well.
+        (args.tun_ip, args.tun_gateway) = (Some(ip), Some(gateway));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     let mut tproxy_args = tun_settings(&args)?;
@@ -431,6 +462,27 @@ pub unsafe extern "C" fn tun2proxy_stop() -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tun_device_gets_a_network_of_its_own() {
+        for (others, expected) in [
+            (&[][..], 0),
+            (&[[127, 0, 0, 1], [192, 168, 0, 2], [10, 0, 1, 33], [10, 8, 0, 2]], 0),
+            (&[[10, 0, 0, 33]], 1),
+            (&[[10, 0, 1, 33], [10, 0, 0, 7]], 2),
+        ] {
+            let others = others.iter().copied().map(Into::into).collect::<Vec<_>>();
+            let (ip, gateway) = tun_addresses(&others);
+            assert_eq!(
+                (ip.octets(), gateway.octets()),
+                ([10, 0, expected, 33], [10, 0, expected, 1]),
+                "{others:?}"
+            );
+        }
+        let (ip, gateway) = tun_addresses(&[]);
+        assert_eq!((tproxy_config::TUN_IPV4, tproxy_config::TUN_GATEWAY), (ip.into(), gateway.into()));
+    }
 
     #[test]
     fn run_token_guard_clears_global_state_after_stop() {
