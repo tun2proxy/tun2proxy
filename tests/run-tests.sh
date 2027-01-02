@@ -5,9 +5,28 @@
 #
 # Run as follows (with permission to access the Docker daemon):
 # ./run-tests.sh
+#
+# To run the performance tests defined in tests/compose.performance.yaml instead, which compare
+# tun2proxy to tun2socks and hev-socks5-tunnel:
+# ./run-tests.sh performance
+#
+# The performance tests only require Docker with the Compose plugin. The results of both are printed to
+# the terminal and, in GitHub Actions, additionally written to the job summary.
+#
+# The performance tests fail if a tool does not start or a transfer fails, but not because something is
+# slow. Their numbers depend on the machine and on what else it does, so only compare those of the same
+# run. Uploads are kept in memory, which takes up to 2 GiB.
 
 SCRIPT_DIR="$(dirname "$0")"
-COMPOSE=(docker compose -f "$SCRIPT_DIR/compose.yaml")
+case "${1:-}" in
+    '') COMPOSE_FILE=compose.yaml ;;
+    performance) COMPOSE_FILE=compose.performance.yaml ;;
+    *)
+        echo "Usage: $0 [performance]" >&2
+        exit 2
+        ;;
+esac
+COMPOSE=(docker compose -f "$SCRIPT_DIR/$COMPOSE_FILE")
 
 # In GitHub Actions, let the tests write the outcome of each test to the job summary.
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -f "${GITHUB_STEP_SUMMARY:-}" ]; then

@@ -1,0 +1,78 @@
+# Environment for comparing the performance of tun2proxy to that of similar tools.
+#
+# As in compose.yaml, the client can only reach the web server through the proxy, which is
+# attached to both networks.
+#
+# Run with the following command, which only requires Docker with the Compose plugin:
+#   tests/run-tests.sh performance
+
+name: tun2proxy-performance-tests
+
+# Size of each of the files to download and upload, in the format of truncate(1).
+x-file-size: &file-size 256M
+
+services:
+  web:
+    image: nginx:alpine
+    # The files are sparse, so that neither creating nor reading them involves the disk.
+    command:
+      - sh
+      - -c
+      - cd /usr/share/nginx/html && truncate -s "$$FILE_SIZE" 1.bin 2.bin 3.bin 4.bin && exec nginx -g 'daemon off;'
+    environment:
+      FILE_SIZE: *file-size
+    volumes:
+      - ./config/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    tmpfs: [/srv/upload]
+    networks:
+      backend:
+        ipv4_address: 172.29.84.10
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "80"]
+      interval: 2s
+      retries: 60
+
+  # Dante, which the integration tests use, is slower than some of the tools and would hence
+  # limit their throughput.
+  socks:
+    image: ghcr.io/heiher/hev-socks5-server:2.15.0
+    networks:
+      frontend:
+        ipv4_address: 172.29.83.20
+      backend:
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "1080"]
+      interval: 2s
+      retries: 60
+
+  tests:
+    build:
+      context: ..
+      dockerfile: tests/Dockerfile
+      target: performance-tests
+    networks: [frontend]
+    # Required for creating the TUN device and changing routes.
+    cap_add: [NET_ADMIN]
+    devices: [/dev/net/tun]
+    environment:
+      PROXY_ADDRESS: 172.29.83.20
+      PROXY_PORT: 1080
+      WEB_SERVER: 172.29.84.10
+      FILE_SIZE: *file-size
+    depends_on:
+      web:
+        condition: service_healthy
+      socks:
+        condition: service_healthy
+
+networks:
+  frontend:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.83.0/24
+  backend:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.84.0/24

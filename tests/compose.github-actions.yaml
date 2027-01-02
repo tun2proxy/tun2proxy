@@ -1,5 +1,5 @@
-# Additions to compose.yaml when running in GitHub Actions, applied by run-tests.sh: makes the
-# job summary file available to the tests, which append the outcome of each test to it.
+# Additions to compose.yaml and compose.performance.yaml when running in GitHub Actions, applied by
+# run-tests.sh: makes the job summary file available to the tests, which append their results to it.
 services:
   tests:
     environment:

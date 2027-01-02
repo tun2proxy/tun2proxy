@@ -101,6 +101,7 @@ services:
     build:
       context: ..
       dockerfile: tests/Dockerfile
+      target: tests
     networks: [frontend]
     # Required for creating the TUN device and changing routes and /etc/resolv.conf.
     privileged: true
