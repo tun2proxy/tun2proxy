@@ -8,22 +8,28 @@
 
 name: tun2proxy-performance-tests
 
-# Size of each of the files to download and upload, in the format of truncate(1).
-x-file-size: &file-size 256M
+# Sizes of the files to download and upload, in the format of truncate(1).
+x-file-sizes: &file-sizes ${FILE_SIZES:-256M 20G}
 
 services:
   web:
     image: nginx:alpine
-    # The files are sparse, so that neither creating nor reading them involves the disk.
+    # The files are sparse, so that they take no memory, although they are in a tmpfs. On a disk, they
+    # would have to go through the page cache, which is slower than some of the tools.
     command:
       - sh
       - -c
-      - cd /usr/share/nginx/html && truncate -s "$$FILE_SIZE" 1.bin 2.bin 3.bin 4.bin && exec nginx -g 'daemon off;'
+      - |
+        for size in $$FILE_SIZES; do
+          mkdir -p "/srv/download/$$size" && cd "/srv/download/$$size" || exit
+          truncate -s "$$size" 1.bin 2.bin 3.bin 4.bin || exit
+        done
+        exec nginx -g 'daemon off;'
     environment:
-      FILE_SIZE: *file-size
+      FILE_SIZES: *file-sizes
     volumes:
       - ./config/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-    tmpfs: [/srv/upload]
+    tmpfs: [/srv]
     networks:
       backend:
         ipv4_address: 172.29.84.10
@@ -54,11 +60,13 @@ services:
     # Required for creating the TUN device and changing routes.
     cap_add: [NET_ADMIN]
     devices: [/dev/net/tun]
+    # For the file to upload, which is sparse as well.
+    tmpfs: [/tmp]
     environment:
       PROXY_ADDRESS: 172.29.83.20
       PROXY_PORT: 1080
       WEB_SERVER: 172.29.84.10
-      FILE_SIZE: *file-size
+      FILE_SIZES: *file-sizes
     depends_on:
       web:
         condition: service_healthy

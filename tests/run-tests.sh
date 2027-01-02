@@ -15,7 +15,8 @@
 #
 # The performance tests fail if a tool does not start or a transfer fails, but not because something is
 # slow. Their numbers depend on the machine and on what else it does, so only compare those of the same
-# run. Uploads are kept in memory, which takes up to 2 GiB.
+# run. They take about 25 minutes, most of which is for the files of 20 GB. To leave these out:
+# FILE_SIZES=256M ./run-tests.sh performance
 
 SCRIPT_DIR="$(dirname "$0")"
 case "${1:-}" in
